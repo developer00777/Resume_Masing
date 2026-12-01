@@ -34,15 +34,29 @@ fetched at mask-time, stamped center-aligned on every page of the resume PDF.
 """
 from __future__ import annotations
 
+import hashlib
 import re
+import threading
+from collections import OrderedDict
 
-import fitz
+import pymupdf as fitz
+
+try:
+    import numpy as np
+except ImportError:                     # the slow pure-Python paths still work
+    np = None
 
 from . import pii, residual
 
-#: Redaction fill. White, not black — the redacted region should read as blank
-#: space on the page rather than a censor bar.
+#: Redaction fill on a plain white page. Not black -- the redacted region should
+#: read as blank space rather than a censor bar. On anything that is not white
+#: the fill is sampled from the page instead (see _background_fill): a white
+#: box punched into a navy header bar is as loud as a black one on white.
 REDACT_FILL = (1.0, 1.0, 1.0)
+
+
+class EncryptedPdfError(ValueError):
+    """The resume needs a password to open, so it cannot be read or masked."""
 
 def _digits(s: str) -> str:
     return pii.digits(s)
@@ -66,7 +80,39 @@ def _mark_rects(page: fitz.Page) -> list[fitz.Rect]:
     except Exception:
         return []
     limit = page.rect.get_area() * _PAGE_MARK_RATIO
-    return [d["rect"] for d in drawings if d["rect"].get_area() < limit]
+    rm = page.rotation_matrix
+    return [d["rect"] * rm for d in drawings if d["rect"].get_area() < limit]
+
+
+# --- orientation -------------------------------------------------------------
+# Everything geometric in this module -- reading order, rows, "the label to
+# the LEFT of the value", the line ABOVE it -- is meant in the orientation the
+# reader sees. PyMuPDF reports words, search hits, drawings and images in the
+# page's UNROTATED space, which on a page with /Rotate set is turned a quarter
+# or half turn from that: on a 180-degree page "+91 98765 43210" sorted by x
+# reads "43210 98765 +91" and was never matched. So the layout is built in
+# visible space, and each redaction is turned back just before it is added.
+
+def _visible_words(page: fitz.Page) -> list:
+    words = page.get_text("words")
+    if not page.rotation:
+        return words
+    rm = page.rotation_matrix
+    out = []
+    for w in words:
+        r = fitz.Rect(w[:4]) * rm
+        out.append((r.x0, r.y0, r.x1, r.y1) + tuple(w[4:]))
+    return out
+
+
+def _page_layout(page: fitz.Page, marks: bool = True) -> "_Layout":
+    return _Layout(_visible_words(page), _mark_rects(page) if marks else None)
+
+
+def _search(page: fitz.Page, s: str) -> list[fitz.Rect]:
+    """page.search_for(), in visible space."""
+    rm = page.rotation_matrix
+    return [r * rm for r in page.search_for(s)]
 
 
 # --- page layout ----------------------------------------------------------
@@ -401,6 +447,29 @@ _CONTACT_LABEL_RE = re.compile(
     re.I,
 )
 
+#: What may be taken to the RIGHT of a value: a separator left hanging, or the
+#: bracketed annotation that says which line it is ("(Mobile)", "(R)"). Never a
+#: word label -- one written after a value labels the NEXT field on the row:
+#:
+#:     Email: rahul@example.com     Current Location: Pune
+#:
+#: took "Current" off "Location", and "Address:" off "12 MG Road", while the
+#: label grammar was applied in both directions.
+_TRAILING_RE = re.compile(
+    rf"^[{_LABEL_SEPS}]+$"
+    rf"|^\s*[(\[]\s*(?:{_LABEL_WORDS}|[mrowhp])\s*[)\]][{_LABEL_SEPS}]*$",
+    re.I,
+)
+
+#: A label written on the line ABOVE a value has to name a contact channel.
+#: "Address:" alone is a postal-address label far more often than an email
+#: one, and taking it took the address with it.
+_CHANNEL_RE = re.compile(
+    r"e[-_\s]*mail|mail|phone|mob|cell|tel|contact|whats?[\s-]?app|landline|fax|"
+    r"(?:^|[^a-z])ph(?:[^a-z]|$)",
+    re.I,
+)
+
 #: Words that hold a label together without being one ("NAME OF THE
 #: CANDIDATE"). Absorbed only in the middle of a run -- a label never starts
 #: or ends on one, and trailing ones are trimmed back off before committing.
@@ -537,7 +606,13 @@ def _walk_labels(rect: fitz.Rect, row: list, block: int | None,
                 and not (tied or separator)):
             break                          # another column's word, with nothing
                                            # tying it to this value -- see above
-        if _CONTACT_LABEL_RE.match(text):
+        if forward:
+            # Rightwards only the value's own trailing annotation goes -- see
+            # _TRAILING_RE. Anything else belongs to the next field.
+            if not _TRAILING_RE.match(text):
+                break
+            absorbed.append((nearest, False))
+        elif _CONTACT_LABEL_RE.match(text):
             absorbed.append((nearest, False))
             tied = tied or separator
         elif absorbed and _LABEL_CONNECTOR_RE.match(text):
@@ -625,7 +700,7 @@ def _absorb_marks(rect: fitz.Rect, layout: _Layout) -> fitz.Rect:
 _LABEL_ABOVE_LINES = 1.4
 
 
-def _absorb_label_above(rect: fitz.Rect, layout: _Layout) -> fitz.Rect:
+def _absorb_label_above(rect: fitz.Rect, layout: _Layout) -> fitz.Rect | None:
     """Grow `rect` upwards over a label written ABOVE the value, not beside it.
 
     A sidebar stacks its contact block rather than tabulating it:
@@ -648,43 +723,48 @@ def _absorb_label_above(rect: fitz.Rect, layout: _Layout) -> fitz.Rect:
         contact block is out of reach;
       * and it ends in a separator. "Mobile:" is bound to what follows it;
         "PERSONAL INFO" is not bound to anything, and stays.
+
+    Two more keep it off a neighbouring field. The line has to be NOTHING but
+    the label -- "Address: Bangalore" above an unlabelled email is the
+    address's own label and value, not the email's label -- and the label has
+    to name a contact channel (_CHANNEL_RE).
+
+    Returns the label's own rect, or None. It is redacted as a rect of its
+    own: growing the value's rect up over it covered everything on the line
+    above across the value's whole width, which is how "Address: Bangalore,
+    Karnataka" came out as "ka".
     """
     block = layout.block_for(rect)
     if block is None:
-        return rect
+        return None
     height = max(1.0, rect.y1 - rect.y0)
     above = [w for w in layout.words
              if w[5] == block and w[3] <= rect.y0 + 0.5
              and rect.y0 - w[3] < height * _LABEL_ABOVE_LINES]
     if not above:
-        return rect
+        return None
 
-    # The nearest line above, and only the run of labels it starts with: a
-    # trailing word that is not a label ("Mobile: INDIA") is not ours to take.
     baseline = max(w[3] for w in above)
     line = sorted((w for w in above if w[3] > baseline - 2.0), key=lambda w: w[0])
-    run: list = []
-    for w in line:
-        if not _CONTACT_LABEL_RE.match(w[4].strip()):
-            break
-        run.append(w)
-    if not run:
-        return rect
+    if not all(_CONTACT_LABEL_RE.match(w[4].strip()) for w in line):
+        return None                        # the line carries a value of its own
+    if not _CHANNEL_RE.search(" ".join(w[4] for w in line)):
+        return None
 
     # Bound to the value below it, and standing over it rather than off to one
     # side. Overlap rather than a shared left edge: the two are set as a pair
     # but not to the same pixel -- JA-26736 indents its address 4pt left of
     # the "E-mail:" above it, and requiring alignment left the label behind.
-    tail = run[-1][4].strip()
+    tail = line[-1][4].strip()
     if not tail or tail[-1].isalnum():
-        return rect
-    if run[-1][2] < rect.x0 - 1.0 or run[0][0] > rect.x1 + 1.0:
-        return rect
-    return fitz.Rect(min(rect.x0, run[0][0]), min(w[1] for w in run),
-                     max(rect.x1, run[-1][2]), rect.y1)
+        return None
+    if line[-1][2] < rect.x0 - 1.0 or line[0][0] > rect.x1 + 1.0:
+        return None
+    return fitz.Rect(line[0][0], min(w[1] for w in line),
+                     line[-1][2], min(max(w[3] for w in line), rect.y0))
 
 
-def _absorb_labels(rect: fitz.Rect, layout: _Layout) -> fitz.Rect:
+def _grow_hit(rect: fitz.Rect, layout: _Layout) -> list[fitz.Rect]:
     """Grow `rect` over the label that introduces the value and the annotation
     that trails it, so the masked row says nothing about what was removed.
 
@@ -692,6 +772,9 @@ def _absorb_labels(rect: fitz.Rect, layout: _Layout) -> fitz.Rect:
     label box reached the line underneath, and it buys nothing:
     apply_redactions() deletes every glyph whose box merely INTERSECTS the
     annotation, so covering the label's row is enough to remove it.
+
+    Returns the grown value rect, plus a separate rect for a label written on
+    the line above it when there is one.
     """
     grown = _absorb_glued_tail(_absorb_glued_label(rect, layout), layout)
     row = layout.row_for(grown)
@@ -705,12 +788,20 @@ def _absorb_labels(rect: fitz.Rect, layout: _Layout) -> fitz.Rect:
     # Only when nothing was found beside it. A value with its label already on
     # the row is not also labelled by the line above, and reaching for one
     # would start taking the row before a tabulated contact block.
-    if grown == rect:
-        grown = _absorb_label_above(grown, layout)
+    above = _absorb_label_above(grown, layout) if grown == rect else None
     # Last, so a mark is measured against the whole of what is being removed:
     # the label's own paint box is part of the field's, and covering only the
     # value leaves the rest of it behind.
-    return _absorb_marks(grown, layout)
+    out = [_absorb_marks(grown, layout)]
+    if above is not None:
+        out.append(above)
+    return out
+
+
+def _absorb_labels(rect: fitz.Rect, layout: _Layout) -> fitz.Rect:
+    """The grown value rect alone (see _grow_hit, which also returns a label
+    written on the line above as a rect of its own)."""
+    return _grow_hit(rect, layout)[0]
 
 
 def _rects_for(page: fitz.Page, s: str, layout: _Layout) -> list[fitz.Rect]:
@@ -725,12 +816,12 @@ def _rects_for(page: fitz.Page, s: str, layout: _Layout) -> list[fitz.Rect]:
     if kind == pii.PHONE:
         found = _phone_rects(s, layout)
     elif kind == pii.EMAIL:
-        found = [_clip_literal(r, layout) for r in page.search_for(s)]
+        found = [_clip_literal(r, layout) for r in _search(page, s)]
     else:
         return []
     # The label goes with the value: an "Email ID:" left standing over white
     # space is the defect, not the fix.
-    return [_absorb_labels(r, layout) for r in found]
+    return [g for r in found for g in _grow_hit(r, layout)]
 
 
 #: The corner a resume's own branding sits in -- a consultancy's watermark or
@@ -773,7 +864,8 @@ def _words_over(box: fitz.Rect, layout: _Layout) -> bool:
 
 
 def _corner_image_rects(page: fitz.Page,
-                        layout: _Layout | None = None) -> list[fitz.Rect]:
+                        layout: _Layout | None = None,
+                        first_page_marks: set | None = None) -> list[fitz.Rect]:
     """Branding sitting in the page's top-right corner.
 
     A resume that arrives with an agency's watermark stamped over its top
@@ -781,9 +873,13 @@ def _corner_image_rects(page: fitz.Page,
     -- it is not this client's mark -- and identifying, since the same corner
     is where photographs go. Neither belongs in an anonymised resume.
 
-    Every page, not only the first: an agency that stamps its mark on a resume
-    stamps it on all of them, and the copy the client reads must not carry
-    somebody else's branding on page three either.
+    The corner bounds describe a page HEADER, so they are applied as-is only
+    to the first page. On a later page the top of the page is body content --
+    a chart or a certification badge in the top-right of page two was being
+    blanked as "branding". An agency that stamps every page stamps the SAME
+    image, though, so on later pages an image is removed only when it is one
+    of the images already removed from page one (`first_page_marks`, image
+    digests, filled in by this call on page one).
 
     Three things keep this off content. The corner bounds above, which is the
     main one. Size, so a scanned resume -- one page-sized image, and the whole
@@ -807,19 +903,27 @@ def _corner_image_rects(page: fitz.Page,
     cy = rect.y0 + rect.height * _CORNER_MARK_BOTTOM
     limit = rect.get_area() * _CORNER_MARK_MAX_AREA
     try:
-        infos = page.get_image_info()
+        infos = page.get_image_info(hashes=True)
     except Exception:
         return []
+    first_page = page.number == 0
+    rm = page.rotation_matrix
     out: list[fitz.Rect] = []
     for info in infos:
-        box = fitz.Rect(info["bbox"])
+        raw = fitz.Rect(info["bbox"])           # unrotated: what removal needs
+        box = raw * rm                          # visible: what "top-right" means
         if box.is_empty or box.get_area() > limit:
             continue
         if box.x0 < cx or box.y1 > cy:
             continue
+        digest = info.get("digest")
+        if not first_page and (first_page_marks is None or digest not in first_page_marks):
+            continue
         if layout is not None and _words_over(box, layout):
             continue
-        out.append(box)
+        if first_page and first_page_marks is not None and digest:
+            first_page_marks.add(digest)
+        out.append(raw)
     return out
 
 
@@ -835,10 +939,104 @@ def _remove_images(page: fitz.Page, rects: list[fitz.Rect]) -> None:
                           text=fitz.PDF_REDACT_TEXT_NONE)
 
 
+#: A sampled fill this close to white is written as pure white, so ordinary
+#: white pages are filled exactly as they always were.
+_FILL_SNAP_TO_WHITE = 0.03
+
+#: How far outside a redaction the background is sampled, in points.
+_FILL_RING = 2.0
+
+
+def _render_rgb(page: fitz.Page):
+    """The page as an RGB array at 1 px/pt, for sampling fill colours, or None."""
+    if np is None:
+        return None
+    try:
+        pix = page.get_pixmap(colorspace=fitz.csRGB, alpha=False)
+    except Exception:
+        return None
+    arr = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.stride)
+    return arr[:, :pix.width * 3].reshape(pix.height, pix.width, 3)
+
+
+def _background_fill(rgb, rect: fitz.Rect, page_rect: fitz.Rect) -> tuple:
+    """The colour the page is around `rect`, to fill the redaction with.
+
+    A white fill reads as blank paper only on white paper. Resumes put their
+    contact block in a coloured header or sidebar more often than anywhere
+    else, and there the white fill left a white box in the middle of the bar.
+    Sampling a thin ring just outside the redaction and taking its median
+    fills with the bar's own colour; the median ignores the odd glyph from a
+    neighbouring word that the ring catches.
+    """
+    if rgb is None:
+        return REDACT_FILL
+    h, w = rgb.shape[:2]
+    sx, sy = w / max(1.0, page_rect.width), h / max(1.0, page_rect.height)
+    x0 = max(0, int((rect.x0 - _FILL_RING) * sx)); x1 = min(w, int((rect.x1 + _FILL_RING) * sx) + 1)
+    y0 = max(0, int((rect.y0 - _FILL_RING) * sy)); y1 = min(h, int((rect.y1 + _FILL_RING) * sy) + 1)
+    ix0 = max(x0, int(rect.x0 * sx)); ix1 = min(x1, int(rect.x1 * sx) + 1)
+    iy0 = max(y0, int(rect.y0 * sy)); iy1 = min(y1, int(rect.y1 * sy) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return REDACT_FILL
+    box = rgb[y0:y1, x0:x1].reshape(-1, 3)
+    keep = np.ones((y1 - y0, x1 - x0), bool)
+    keep[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0] = False
+    ring = box[keep.reshape(-1)]
+    if not len(ring):
+        return REDACT_FILL
+    colour = tuple(float(v) / 255 for v in np.median(ring, axis=0))
+    if min(colour) >= 1 - _FILL_SNAP_TO_WHITE:
+        return REDACT_FILL
+    return colour
+
+
+def _redact(page: fitz.Page, rects: list[fitz.Rect]) -> int:
+    """Add a redaction per rect, filled with the page's own colour there, and
+    apply them. Returns how many were added."""
+    if not rects:
+        return 0
+    rgb = _render_rgb(page)
+    derot = page.derotation_matrix
+    for rect in rects:
+        page.add_redact_annot(rect * derot, fill=_background_fill(rgb, rect, page.rect))
+    page.apply_redactions()
+    return len(rects)
+
+
+def find_known(doc: fitz.Document, values: list[str]) -> tuple[list[str], set[str]]:
+    """Which of the phone/email `values` are on the pages as text.
+
+    Returns (looked_for, found): `looked_for` is `values` expanded and cut down
+    to the phones and emails mask_pdf_bytes() would act on; `found` is those it
+    can locate, by the same matching the redaction uses. A value in
+    `looked_for` but not in `found` is either not in the resume at all, or in
+    it somewhere text extraction cannot see -- an image, outlined text.
+    """
+    wanted = [v for v in pii.expand([str(s) for s in values or ()])
+              if pii.classify(v) in (pii.PHONE, pii.EMAIL)]
+    found: set[str] = set()
+    for page in doc:
+        if len(found) == len(wanted):
+            break
+        layout = _page_layout(page, marks=False)
+        for v in wanted:
+            if v in found:
+                continue
+            if pii.classify(v) == pii.PHONE:
+                hit = _phone_rects(v, layout)
+            else:
+                hit = _search(page, v)
+            if hit:
+                found.add(v)
+    return wanted, found
+
+
 def mask_pdf_bytes(pdf_bytes: bytes, mask_strings: list[str],
                    watermark_png: bytes | None = None,
                    watermark_text: str = "",
-                   residual_sweep: bool = True) -> tuple[bytes, int]:
+                   residual_sweep: bool = True,
+                   report: dict | None = None) -> tuple[bytes, int]:
     """True-redact PII strings, then overlay watermark.
 
     Two passes, in this order and for a reason. The first removes the values
@@ -857,16 +1055,32 @@ def mask_pdf_bytes(pdf_bytes: bytes, mask_strings: list[str],
         watermark_text: Fallback text watermark if no image provided.
         residual_sweep: Run the second pass. Off only for measuring what the
             first pass does on its own.
+        report: Optional dict, filled in with what was actually done:
+            ``redactions`` (PII regions removed), ``images_removed`` (corner
+            branding/photos blanked), ``watermark_stamped`` (True only if a
+            watermark really went onto the pages -- an image that cannot be
+            decoded stamps nothing), and ``scrubbed`` (non-page places
+            cleared: links, form fields, comments, bookmarks, metadata).
 
     Returns:
-        (masked_pdf_bytes, redacted_region_count)
+        (masked_pdf_bytes, redacted_region_count) -- the count is PII
+        redactions only; removed corner images are reported separately.
+
+    Raises:
+        EncryptedPdfError: the PDF needs a password to open.
     """
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    if doc.needs_pass:
+        doc.close()
+        raise EncryptedPdfError(
+            "This resume is a password-protected PDF, so it could not be read or masked.")
     hits = 0
-    # One prepared pixmap per opacity the document turns out to need.
-    # prepare_watermark() walks every pixel of the logo, so a resume whose
-    # pages are all the same colour -- which is nearly all of them -- still
-    # pays for that exactly once.
+    images_removed = 0
+    scrubbed = 0
+    stamped = False
+    first_page_marks: set = set()
+    # One prepared pixmap per opacity the document turns out to need (and
+    # prepare_watermark() caches across documents too).
     watermarks: dict[float, fitz.Pixmap | None] = {}
     # expand() splits a Contact field holding several phone numbers into one
     # entry per number. Left whole, such a value is too long to classify as a
@@ -875,19 +1089,15 @@ def mask_pdf_bytes(pdf_bytes: bytes, mask_strings: list[str],
     wanted = pii.expand([str(s) for s in mask_strings])
 
     for page in doc:
-        # Index the page once — every mask string is matched against this, and
+        # Index the page once -- every mask string is matched against this, and
         # reading the page is the expensive part of this loop.
-        layout = _Layout(page.get_text("words"), _mark_rects(page))
+        layout = _page_layout(page)
 
         page_rects: list[fitz.Rect] = []
         for s in wanted:
             page_rects.extend(_rects_for(page, s, layout))
 
-        for rect in _bridge_separators(_dedupe_rects(page_rects), layout):
-            page.add_redact_annot(rect, fill=REDACT_FILL)
-            hits += 1
-
-        page.apply_redactions()
+        hits += _redact(page, _bridge_separators(_dedupe_rects(page_rects), layout))
 
         # --- second pass --------------------------------------------------
         # Re-read the page: the layout above describes the page before
@@ -896,25 +1106,25 @@ def mask_pdf_bytes(pdf_bytes: bytes, mask_strings: list[str],
         # ones the first pass uses, so a residual hit is redacted exactly
         # like a Contact-record hit, label and all.
         if residual_sweep:
-            left = _Layout(page.get_text("words"), _mark_rects(page))
-            found = [_absorb_labels(_clip_to_line(rect, key, left), left)
-                     for rect, key in residual.find_residual_rects(page, left.words)]
+            left = _page_layout(page)
+            found = [g for rect, key in residual.find_residual_rects(page, left.words)
+                     for g in _grow_hit(_clip_to_line(rect, key, left), left)]
             if found:
-                for rect in _bridge_separators(_dedupe_rects(found), left):
-                    page.add_redact_annot(rect, fill=REDACT_FILL)
-                    hits += 1
-                page.apply_redactions()
+                hits += _redact(page, _bridge_separators(_dedupe_rects(found), left))
             # The glyphs under a mailto: link are gone by now; the link's own
-            # URI still holds the address until this runs.
-            residual.scrub_links(page)
+            # URI still holds the address until this runs. Form fields and
+            # comments are not page content either, so redaction never saw them.
+            scrubbed += residual.scrub_links(page)
+            scrubbed += residual.scrub_annotations(page, wanted)
 
         # Whatever branding or photograph the resume already carries in its
         # top corner goes too -- see _corner_image_rects. Last, against the
         # page as it now stands, so PII that ran under the logo (already
         # redacted) no longer shields it.
-        corner = _corner_image_rects(page, _Layout(page.get_text("words"), _mark_rects(page)))
+        corner = _corner_image_rects(
+            page, _page_layout(page), first_page_marks)
         _remove_images(page, corner)
-        hits += len(corner)
+        images_removed += len(corner)
 
         # Watermark only when the client actually has one. No stand-in text:
         # a "CONFIDENTIAL" default was being stamped on every masked resume
@@ -929,16 +1139,22 @@ def mask_pdf_bytes(pdf_bytes: bytes, mask_strings: list[str],
                 watermarks[opacity] = prepare_watermark(watermark_png, opacity)
             if watermarks[opacity] is not None:
                 _watermark_image(page, watermarks[opacity])
+                stamped = True
         elif watermark_text:
             _watermark_text(page, watermark_text)
+            stamped = True
 
-    # A phone or email in the document metadata survives redaction untouched
-    # -- it is not on any page.
+    # A phone or email in the document metadata or a bookmark survives
+    # redaction untouched -- it is not on any page.
     if residual_sweep:
-        residual.scrub_metadata(doc)
+        scrubbed += residual.scrub_metadata(doc)
+        scrubbed += residual.scrub_outline(doc, wanted)
 
     out = doc.tobytes(garbage=4, deflate=True)
     doc.close()
+    if report is not None:
+        report.update(redactions=hits, images_removed=images_removed,
+                      watermark_stamped=stamped, scrubbed=scrubbed)
     return out, hits
 
 #: Watermark width as a fraction of the page width. The old value effectively
@@ -1013,57 +1229,130 @@ def watermark_opacity_for(page: fitz.Page) -> float:
                WATERMARK_OPACITY / max(WATERMARK_DARK_TONE, tone))
 
 
+#: Longest side a logo is prepared at. The stamp is 28% of the page wide --
+#: about 170pt, ~700px at 300 dpi -- so anything larger only costs time: a
+#: 2000px logo took 2.6s to prepare, per resume.
+WATERMARK_MAX_SIDE = 1000
+
+#: Prepared logos kept across documents, keyed by (image hash, opacity). A
+#: batch for one client stamps the same logo on every resume; preparing it
+#: once per resume was most of the watermark's cost. Raw samples are cached,
+#: not Pixmap objects, so no MuPDF object is ever shared between the threads
+#: that mask a batch concurrently.
+_PREPARED: "OrderedDict[tuple[str, float], tuple[int, int, bytes] | None]" = OrderedDict()
+_PREPARED_MAX = 32
+_PREPARED_LOCK = threading.Lock()
+
+
+def _prepare_samples(image_bytes: bytes, opacity: float) -> tuple[int, int, bytes] | None:
+    """(width, height, premultiplied RGBA samples) for the stamp, or None if
+    `image_bytes` is not an image MuPDF can decode (SVG, WebP, a corrupt file)."""
+    try:
+        pix = fitz.Pixmap(image_bytes)
+    except Exception:
+        return None
+    if pix.colorspace is None:
+        return None                                 # a bare mask, not a logo
+    # Every colourspace that is not already RGB is converted -- CMYK included.
+    # Only greyscale used to be: a CMYK JPEG (what print/brand teams export)
+    # then failed the 4-channel layout check below and was returned untouched,
+    # i.e. fully opaque, and blotted out the middle of every page.
+    if pix.colorspace.n != 3:
+        pix = fitz.Pixmap(fitz.csRGB, pix)
+    while max(pix.width, pix.height) > WATERMARK_MAX_SIDE:
+        pix.shrink(1)
+    had_alpha = bool(pix.alpha)
+    if not had_alpha:
+        pix = fitz.Pixmap(pix, 1)                   # add a fully opaque alpha
+    w, h = pix.width, pix.height
+    samples = pix.samples
+    if pix.n != 4 or len(samples) < w * h * 4:
+        return None
+    cutoff = WATERMARK_WHITE_CUTOFF
+
+    if np is not None:
+        a = np.frombuffer(samples, np.uint8)[:w * h * 4].reshape(h, w, 4).copy()
+        # An alpha channel that is opaque everywhere says nothing about which
+        # pixels are background: it is an RGB logo saved as RGBA (most design
+        # tools do this), and trusting it stamped the whole white rectangle.
+        if had_alpha and a[..., 3].min() == 255:
+            had_alpha = False
+        if not had_alpha:
+            bg = (a[..., 0] >= cutoff) & (a[..., 1] >= cutoff) & (a[..., 2] >= cutoff)
+            a[bg] = 0                               # background -> transparent
+        visible = a[..., 3] > 0
+        # Premultiplied: scale colour and alpha by the same factor (see below).
+        scaled = (a.astype(np.float32) * opacity).astype(np.uint8)
+        alpha = scaled[..., 3]
+        alpha[visible & (alpha == 0)] = 1
+        a = np.where(visible[..., None], scaled, a)
+        return w, h, a.tobytes()
+
+    data = bytearray(samples[:w * h * 4])
+    if had_alpha and all(data[i] == 255 for i in range(3, len(data), 4)):
+        had_alpha = False
+    for i in range(0, len(data), 4):
+        if not had_alpha and (data[i] >= cutoff and data[i + 1] >= cutoff
+                              and data[i + 2] >= cutoff):
+            data[i] = data[i + 1] = data[i + 2] = data[i + 3] = 0
+            continue                                # background -> transparent
+        if not data[i + 3]:
+            continue                                # already transparent
+        # PyMuPDF pixmap alpha is PREMULTIPLIED, so the colour channels
+        # have to be scaled by the same factor as alpha. Writing straight
+        # RGBA here turned the client's blue logo into a green smear:
+        # (20,74,138,40) rendered as (218,247,216) instead of the correct
+        # (218,227,237). Scaling all four channels keeps premultiplied
+        # samples premultiplied, which is also right for a source that
+        # already carried alpha.
+        data[i] = int(data[i] * opacity)
+        data[i + 1] = int(data[i + 1] * opacity)
+        data[i + 2] = int(data[i + 2] * opacity)
+        data[i + 3] = max(1, int(data[i + 3] * opacity))
+    return w, h, bytes(data)
+
+
 def prepare_watermark(image_bytes: bytes,
                       opacity: float = WATERMARK_OPACITY) -> fitz.Pixmap | None:
     """Turn an uploaded logo into something safe to stamp over a resume.
 
-    Two corrections, both driven by what clients actually upload:
+    Corrections, all driven by what clients actually upload:
 
+      * any colourspace is brought to RGB (CMYK JPEGs included);
       * an opaque background is made transparent, so the logo does not arrive
-        as a filled rectangle sitting on top of the text;
+        as a filled rectangle sitting on top of the text -- including an RGBA
+        file whose alpha is opaque everywhere;
       * what remains is faded to WATERMARK_OPACITY, so the text underneath
-        stays readable.
+        stays readable;
+      * an oversized logo is shrunk to WATERMARK_MAX_SIDE first.
 
-    A source that already carries alpha is trusted about which pixels are
+    A source with real transparency is trusted about which pixels are
     background -- its transparency is scaled, not second-guessed.
 
-    Done once per document rather than per page: it walks every pixel, and a
-    554x554 logo is ~300k of them.
+    Returns None when the bytes are not a decodable image; callers must then
+    report that no watermark was stamped. Cached across documents.
     """
     if not image_bytes:
         return None
-    try:
-        pix = fitz.Pixmap(image_bytes)
-        if pix.n - pix.alpha < 3:
-            pix = fitz.Pixmap(fitz.csRGB, pix)      # greyscale/CMYK -> RGB
-        had_alpha = bool(pix.alpha)
-        if not had_alpha:
-            pix = fitz.Pixmap(pix, 1)               # add a fully opaque alpha
-        data = bytearray(pix.samples)
-        if len(data) != pix.width * pix.height * 4:
-            return pix                              # unexpected layout; leave it alone
-        cutoff = WATERMARK_WHITE_CUTOFF
-        for i in range(0, len(data), 4):
-            if not had_alpha and (data[i] >= cutoff and data[i + 1] >= cutoff
-                                  and data[i + 2] >= cutoff):
-                data[i] = data[i + 1] = data[i + 2] = data[i + 3] = 0
-                continue                            # background -> transparent
-            if not data[i + 3]:
-                continue                            # already transparent
-            # PyMuPDF pixmap alpha is PREMULTIPLIED, so the colour channels
-            # have to be scaled by the same factor as alpha. Writing straight
-            # RGBA here turned the client's blue logo into a green smear:
-            # (20,74,138,40) rendered as (218,247,216) instead of the correct
-            # (218,227,237). Scaling all four channels keeps premultiplied
-            # samples premultiplied, which is also right for a source that
-            # already carried alpha.
-            data[i] = int(data[i] * opacity)
-            data[i + 1] = int(data[i + 1] * opacity)
-            data[i + 2] = int(data[i + 2] * opacity)
-            data[i + 3] = max(1, int(data[i + 3] * opacity))
-        return fitz.Pixmap(fitz.csRGB, pix.width, pix.height, bytes(data), True)
-    except Exception:
+    key = (hashlib.sha256(image_bytes).hexdigest(), round(float(opacity), 4))
+    with _PREPARED_LOCK:
+        hit = key in _PREPARED
+        prepared = _PREPARED.get(key)
+        if hit:
+            _PREPARED.move_to_end(key)
+    if not hit:
+        try:
+            prepared = _prepare_samples(image_bytes, opacity)
+        except Exception:
+            prepared = None
+        with _PREPARED_LOCK:
+            _PREPARED[key] = prepared
+            while len(_PREPARED) > _PREPARED_MAX:
+                _PREPARED.popitem(last=False)
+    if prepared is None:
         return None
+    w, h, data = prepared
+    return fitz.Pixmap(fitz.csRGB, w, h, data, True)
 
 
 def _watermark_image(page: fitz.Page, pixmap: fitz.Pixmap) -> None:
@@ -1107,7 +1396,8 @@ def _watermark_image(page: fitz.Page, pixmap: fitz.Pixmap) -> None:
 
 
 def _watermark_text(page: fitz.Page, text: str) -> None:
-    """Fallback: diagonal, semi-transparent watermark text if no image provided.
+    """Fallback: horizontal, semi-transparent watermark text, used only when
+    the caller passes watermark_text and no image.
 
     Sized to a modest fraction of the page width (measured via real font
     metrics, not a length-based guess) so it reads as a watermark stamp

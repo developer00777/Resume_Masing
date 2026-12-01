@@ -1,8 +1,10 @@
 """PII detection & classification -- precision-first.
 
-The service must redact exactly three things and nothing else:
+The service must redact exactly two things and nothing else:
 
-    candidate name, phone number(s), email address(es)
+    phone number(s), email address(es)
+
+(The candidate's name used to be a third. It is no longer masked.)
 
 Everything else a resume contains has to survive untouched. Resumes are dense
 with numbers that a permissive phone regex happily swallows, and every one of
@@ -135,7 +137,30 @@ _ID_LABEL_RE = re.compile(
     # reading the label, so "code" belongs in the trailing noun group as well
     # as in the list above -- it is how HR systems name an id.
     r"[ \t]*(?:no\.?|num(?:ber)?|code|id|#)?[ \t]*"
-    r"[:\-|" + EN_DASH + EM_DASH + r"]?[ \t]*$",
+    r"[:\-|" + EN_DASH + EM_DASH + r"]?[ \t]*$"
+    # Labels that name an id without a numbering noun.
+    r"|(?:^|[^A-Za-z])(?:a/c|uan|pnr|esic?|folio|cin|din|llpin)"
+    r"[ \t]*[:\-|" + EN_DASH + EM_DASH + r"]?[ \t]*$"
+    # And the general case: ANY word followed by No/Number/#, unless that word
+    # is a contact channel ("Mobile No", "Contact Number", "Office No").
+    # Enumerating id nouns one by one is how "Policy No", "Application No.",
+    # "PF No" and "Membership No" all got their ten-digit numbers redacted as
+    # Indian mobiles.
+    r"|(?:^|[^A-Za-z'’])(?!(?:" + "|".join((
+        r"phone", r"mobile", r"mob", r"cell", r"cellular", r"tel", r"telephone",
+        r"contact", r"cont", r"whats?app", r"ph", r"landline", r"fax", r"alt",
+        r"alternate", r"alternative", r"emergency", r"office", r"home", r"res",
+        r"residence", r"residential", r"personal", r"primary", r"secondary",
+        r"work", r"father", r"mother", r"parent", r"guardian", r"spouse", r"husband",
+        r"wife", r"official", r"business", r"direct", r"hp", r"ext", r"self",
+        r"candidate", r"applicant",
+        # prose: "reach me on my No: ..."
+        r"my", r"our", r"your", r"his", r"her", r"the", r"a", r"an", r"same",
+        r"new", r"old", r"other", r"another",
+        r"m", r"t", r"c", r"o", r"r", r"h", r"p", r"w",
+    )) + r")(?:['’]s)?[ \t.]*(?:no\.?|num(?:ber)?|#))"
+    r"[A-Za-z][A-Za-z.\-]*(?:['’]s)?[ \t.]*(?:no\.?|num(?:ber)?|#)"
+    r"[ \t]*[:\-|" + EN_DASH + EM_DASH + r"]?[ \t]*$",
     re.I,
 )
 

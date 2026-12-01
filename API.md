@@ -55,10 +55,11 @@ Base URL: https://resume-masker-production.up.railway.app
 
 | Header | Used by | Current live behavior |
 |---|---|---|
-| `X-API-Key` | `/mask`, `/mask/batch`, `/mask/inline`, `/watermark/upload`, `/clients/self-register` | **Enforced** — 401 without it |
+| `X-API-Key` | every write endpoint, plus `POST /page/launch-token` | **Enforced** — 401 without it, 503 if the server has no `MASK_API_KEY` (fails closed) |
+| `X-Page-Token` | what the browser pages send instead of the key: `/mask`, `/mask/batch`, `/mask/jobs/*`, `/watermark/*`, `/candidate/settings`, `/clients/self-register`. Short-lived and limited to the Job Applicants (and their client Accounts) the page was opened for | 401 if forged/expired |
 | `X-Admin-API-Key` | `GET/PUT/DELETE /admin/clients` | **Enforced** — 401 without it (503 only if `ADMIN_API_KEY` were unset, which it isn't) |
 
-`GET /health` and `GET /popup` never require auth.
+`GET /health` never requires auth. `GET /popup` and `GET /candidate/MaskProfileIndex` render without auth but never contain the API key — they carry a page token. With `MASK_PAGE_REQUIRE_LAUNCH_TOKEN=1` they only open with a launch token (`pt`) from `POST /page/launch-token`, which Salesforce fetches server-to-server.
 
 `status: "error"` responses are returned as **HTTP 200** with a
 human-readable `detail` string — check the `status` field, not the HTTP
@@ -126,7 +127,7 @@ functional today — confirmed live (see §0).
 
 | Var | Set on Railway today? | Notes |
 |---|---|---|
-| `MASK_API_KEY` | ✅ yes | Shared secret for `X-API-Key` on `/mask`, `/mask/batch`, `/mask/inline`, `/watermark/upload`, `/clients/self-register`. `/popup` auto-templates it into its own `fetch()` calls. Request the value through a private channel — not written here. |
+| `MASK_API_KEY` | ✅ yes | Shared secret for `X-API-Key` on `/mask`, `/mask/batch`, `/mask/inline`, `/watermark/upload`, `/clients/self-register`. Never sent to a browser — pages get a page token derived from it. Request the value through a private channel — not written here. |
 | `ADMIN_API_KEY` | ✅ yes | Separate, higher-privilege secret from `MASK_API_KEY` for `X-Admin-API-Key` on `/admin/clients`. Also requested privately. |
 
 ---
@@ -246,8 +247,10 @@ the live Mode A connection. Full field reference in
 
 **Response:**
 ```json
-{ "status": "ok", "masked_content_version_id": "068000000000001AAA", "redacted_regions": 3, "watermark_used": "image:account_001XXXXXXXXXXXXAAA", "detail": null, "job_applicant_name": "JA-26469" }
+{ "status": "ok", "masked_content_version_id": "068000000000001AAA", "redacted_regions": 3, "watermark_used": "image:account_001XXXXXXXXXXXXAAA", "detail": null, "job_applicant_name": "JA-26469", "review": [], "images_removed": 0 }
 ```
+
+`watermark_used` is `"none"` whenever nothing was actually stamped (for example the stored image could not be decoded); `detail` then says why. `review` lists contact details on the record (`"phone"`, `"email"`) that could not be found anywhere in the resume, even after OCR of its images — the masked copy is uploaded, but a recruiter should check it. After masking, the output is searched again for every value that was meant to go; if one is still readable the item fails and nothing is uploaded.
 
 `job_applicant_name` is the Job Applicant's human-readable auto-number
 (e.g. `"JA-26469"`), looked up server-side purely for display — it's
@@ -315,8 +318,8 @@ DELETE /admin/clients/{client_key}        — deregister a DB-managed org
 ### `GET /popup` — embeddable HTML UI
 
 Ready-made "Connect Your Org" + watermark upload + Mask button page for a
-Lightning Component / iframe embed. Auto-templates `MASK_API_KEY` into its
-own `fetch()` calls.
+Lightning Component / iframe embed. Carries a short-lived page token (never
+the API key) for its own `fetch()` calls.
 
 ### `GET /candidate/MaskProfileIndex` + `POST`/`DELETE /candidate/settings`
 

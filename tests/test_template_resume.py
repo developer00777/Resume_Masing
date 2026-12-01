@@ -1,5 +1,5 @@
 """The template resume built for applicants with no resume on file."""
-import fitz
+import pymupdf as fitz
 from fastapi.testclient import TestClient
 
 from app import server, sf_client, template_resume
@@ -69,8 +69,8 @@ def test_mask_builds_template_when_no_resume(monkeypatch):
     # Same watermark as any masked resume: the client's logo, stamped centred.
     logo = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 40, 40), False)
     logo.set_rect(logo.irect, (20, 74, 138))
-    monkeypatch.setattr(server.sf_client, "fetch_watermark_png",
-                        lambda account_id=None, sf=None: logo.tobytes("png"))
+    monkeypatch.setattr(server.sf_client, "fetch_watermark",
+                        lambda account_id=None, sf=None: (logo.tobytes("png"), "global"))
 
     # Even with the name sent for masking, as the Apex did: it stays.
     body = TestClient(server.app).post("/mask", json={"job_applicant_id": "a0X000000000001",

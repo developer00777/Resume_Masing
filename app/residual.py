@@ -31,8 +31,7 @@ front of it, exactly as it does for a first-pass hit.
 """
 from __future__ import annotations
 
-import fitz
-
+import pymupdf as fitz
 from . import pii
 
 
@@ -90,6 +89,68 @@ def find_residual_rects(page: fitz.Page,
 _CONTACT_SCHEMES = ("mailto:", "tel:", "callto:", "sms:", "fax:", "whatsapp:")
 
 
+def _mentions_pii(text: str, wanted: list[str] | tuple = ()) -> bool:
+    """Does `text` hold a phone number or email address -- one the scan
+    recognises, or one of the values we were told to mask?"""
+    if not text:
+        return False
+    if pii.scan_residual(text):
+        return True
+    low = text.lower()
+    td = pii.digits(text)
+    for v in wanted or ():
+        kind = pii.classify(v)
+        if kind == pii.EMAIL and v.strip().lower() in low:
+            return True
+        if kind == pii.PHONE:
+            vd = pii.digits(v)
+            if len(vd) >= pii.MIN_PHONE_DIGITS and vd[-pii.MIN_PHONE_DIGITS - 3:] in td:
+                return True
+    return False
+
+
+def scrub_annotations(page: fitz.Page, wanted: list[str] | tuple = ()) -> int:
+    """Delete form fields and comments that carry a phone number or email.
+
+    Neither is page content: apply_redactions() never touches a form field's
+    value or a sticky note's text, so a fillable resume kept the candidate's
+    email in its "contact" field, and a reviewer's comment kept the phone.
+    """
+    removed = 0
+    try:
+        widgets = list(page.widgets())
+    except Exception:
+        widgets = []
+    for w in widgets:
+        if _mentions_pii(" ".join(str(x or "") for x in (w.field_value, w.field_label)), wanted):
+            page.delete_widget(w)
+            removed += 1
+    for annot in list(page.annots()):
+        if annot.type[0] in (fitz.PDF_ANNOT_LINK, fitz.PDF_ANNOT_WIDGET, fitz.PDF_ANNOT_REDACT):
+            continue
+        info = annot.info or {}
+        if _mentions_pii(" ".join(str(info.get(k) or "") for k in ("content", "title", "subject")), wanted):
+            page.delete_annot(annot)
+            removed += 1
+    return removed
+
+
+def scrub_outline(doc: fitz.Document, wanted: list[str] | tuple = ()) -> int:
+    """Blank bookmark titles that hold a phone number or email address."""
+    try:
+        toc = doc.get_toc(simple=False)
+    except Exception:
+        return 0
+    changed = 0
+    for entry in toc:
+        if _mentions_pii(entry[1], wanted):
+            entry[1] = "Contact"
+            changed += 1
+    if changed:
+        doc.set_toc(toc)
+    return changed
+
+
 def scrub_links(page: fitz.Page) -> int:
     """Delete link annotations that carry a phone number or email address."""
     removed = 0
@@ -115,7 +176,7 @@ def scrub_metadata(doc: fitz.Document) -> int:
 
     Only those: the candidate's name, which Word routinely writes into /title
     and /author from the filename, is no longer masked and is left alone.
-    Returns the fields cleared.
+    Returns the fields cleared (the XMP packet counts as one).
     """
     meta = doc.metadata or {}
     dirty = [k for k in _PII_METADATA_KEYS
@@ -124,11 +185,19 @@ def scrub_metadata(doc: fitz.Document) -> int:
         doc.set_metadata({**{k: v for k, v in meta.items()
                              if k not in ("format", "encryption")},
                           **{k: "" for k in dirty}})
-        # XMP carries its own copy of the same fields, and a reader that finds
-        # both prefers XMP -- clearing only the Info dictionary leaves the
-        # value in the file.
+    # XMP carries its own copy of these fields and more besides, and a reader
+    # that finds both prefers XMP. It is dropped whenever it holds a phone or
+    # email -- not only when the Info dictionary did: an address that lived
+    # only in XMP (dc:creator) used to survive untouched.
+    try:
+        xmp = doc.get_xml_metadata() or ""
+    except Exception:
+        xmp = ""
+    if dirty or (xmp and pii.scan_residual(xmp)):
         try:
             doc.del_xml_metadata()
+            if xmp and not dirty:
+                return 1
         except Exception:
             pass
     return len(dirty)

@@ -48,11 +48,12 @@ docstring for why the cached-token TTL is a conservative guess, not a guarantee)
 /mask/inline never touches Salesforce, so this doesn't apply to it.
 
 Auth: this is a public Railway URL (same pattern as RecruitChamp/LakeStream's other
-Salesforce-facing services), so /mask and /watermark/upload are gated by a shared
+Salesforce-facing services), so every write endpoint is gated by a shared
 secret (MASK_API_KEY, Railway env) checked via the X-API-Key header — otherwise
 anyone with the URL could trigger a masking job or overwrite a client's watermark.
-Off (unenforced) when MASK_API_KEY isn't set, so existing deploys aren't broken
-mid-rollout; /health stays open for Railway's healthcheck.
+It fails CLOSED (503) when MASK_API_KEY is unset. The browser pages never see the
+key: they get a short-lived, record-scoped page token instead (app/page_auth.py),
+sent as X-Page-Token. /health stays open for Railway's healthcheck.
 """
 from __future__ import annotations
 
@@ -60,16 +61,22 @@ import asyncio
 import base64
 import binascii
 from contextlib import asynccontextmanager
+import hmac
+import logging
 import os
 import re
 
+import pymupdf as fitz
 from fastapi import Depends, FastAPI, Request, UploadFile, File, Form, Header, HTTPException
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
-from app import crypto_util, docx_convert, jobs, mask, ocr, pii, sf_client, template_resume
+from app import (crypto_util, docx_convert, jobs, mask, ocr, page_auth, pii, sf_client,
+                 template_resume)
+
+logger = logging.getLogger(__name__)
 
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -102,12 +109,42 @@ app.mount("/static", StaticFiles(directory=os.path.join(_APP_DIR, "static")), na
 templates = Jinja2Templates(directory=os.path.join(_APP_DIR, "templates"))
 
 
-def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+def _expected_api_key() -> str:
     expected = os.environ.get("MASK_API_KEY", "").strip()
     if not expected:
-        return  # not configured yet -> unenforced (see module docstring)
-    if x_api_key != expected:
+        # Fails closed. It used to mean "open to anyone", which turned a
+        # missing env var into an unauthenticated masking service.
+        raise HTTPException(status_code=503,
+                            detail="Service not configured (MASK_API_KEY unset).")
+    return expected
+
+
+def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+    """The API key itself -- for server-to-server callers (Apex, scripts)."""
+    expected = _expected_api_key()
+    if not hmac.compare_digest((x_api_key or "").encode(), expected.encode()):
         raise HTTPException(status_code=401, detail="Missing or invalid X-API-Key.")
+
+
+def page_or_api_key(x_api_key: str | None = Header(default=None),
+                    x_page_token: str | None = Header(default=None)) -> dict | None:
+    """The API key, or a page token from one of this service's own pages.
+
+    Returns None for the API key (unrestricted) or the token's claims, which
+    the route then uses to keep the page to the records it was opened for
+    (page_auth.allows)."""
+    expected = _expected_api_key()
+    if x_api_key and hmac.compare_digest(x_api_key.encode(), expected.encode()):
+        return None
+    claims = page_auth.verify(x_page_token)
+    if claims is not None:
+        return claims
+    raise HTTPException(status_code=401, detail="Missing or invalid X-API-Key / page token.")
+
+
+def _forbidden(record_ids: list[str]) -> str:
+    return ("This page was not opened for " + ", ".join(record_ids[:5])
+            + ". Open the masking page from Salesforce with those records selected.")
 
 
 def require_admin_api_key(x_admin_api_key: str | None = Header(default=None)) -> None:
@@ -153,7 +190,7 @@ def detect_pii(pdf_bytes: bytes) -> list[str]:
 
     Names are not masked, so they are not looked for.
     """
-    import fitz
+    import pymupdf as fitz
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     # Page-by-page, joined with a newline: concatenating page text directly
     # would glue the last line of one page to the first line of the next and
@@ -215,7 +252,16 @@ class MaskResponse(BaseModel):
                     "built from their Contact record in the house template instead.")
     ocr_pages: int = Field(
         default=0,
-        description="How many pages were scanned images, read with OCR before masking.")
+        description="How many pages were read with OCR before masking.")
+    review: list[str] = Field(
+        default_factory=list,
+        description="Contact details ('phone', 'email') the candidate's record holds but that "
+                    "could not be found anywhere in the resume, even after reading its images. "
+                    "Usually the resume simply does not contain them; a recruiter should glance "
+                    "at the masked copy to be sure. Empty when everything was found.")
+    images_removed: int = Field(
+        default=0,
+        description="Corner branding/photographs removed. Not included in redacted_regions.")
 
 
 class WatermarkUploadResponse(BaseModel):
@@ -280,6 +326,8 @@ class InlineMaskResponse(BaseModel):
     redacted_regions: int | None = None
     watermark_used: str = "none"
     detail: str | None = None
+    review: list[str] = Field(default_factory=list)
+    images_removed: int = 0
 
 
 class ClientOrgUpsertRequest(BaseModel):
@@ -359,6 +407,14 @@ async def health() -> dict:
 _UNREAD_SCAN =("This resume is a scanned image and the candidate's details could not be "
                 "read from it reliably, so it was not masked. Please mask it manually.")
 
+#: The post-mask check found a value still on the page. Nothing is uploaded.
+_STILL_VISIBLE = ("A phone number or email address was still readable after masking, so the "
+                  "masked copy was not saved. Please mask this resume manually.")
+
+
+class MaskFailure(Exception):
+    """A resume that must not be reported as masked; str() is the reason."""
+
 
 def _ocr_if_scanned(pdf_bytes: bytes, known: list[str]) -> tuple[bytes, int, str | None]:
     """Give image-only pages a text layer. Returns (pdf_bytes, pages_ocrd,
@@ -371,6 +427,94 @@ def _ocr_if_scanned(pdf_bytes: bytes, known: list[str]) -> tuple[bytes, int, str
     if needed and done < needed:
         return pdf_bytes, done, _UNREAD_SCAN
     return pdf_bytes, done, None
+
+
+def _find_known(pdf_bytes: bytes, values: list[str]) -> tuple[list[str], set[str], list[int]]:
+    """(looked_for, found, pages_that_could_hide_text) for `values` in `pdf_bytes`."""
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        if doc.needs_pass:
+            return [], set(), []
+        wanted, found = mask.find_known(doc, values)
+        hiding = [p.number for p in doc if ocr.may_hide_text(p)] if set(wanted) - found else []
+        return wanted, found, hiding
+    finally:
+        doc.close()
+
+
+def _review_kinds(missing) -> list[str]:
+    kinds = {"phone" if pii.classify(v) == pii.PHONE else "email" for v in missing}
+    return sorted(kinds)
+
+
+def _mask_document(pdf_bytes: bytes, contact_strings: list[str],
+                   watermark_png: bytes | None, watermark_text: str,
+                   allow_no_pii: bool = False) -> dict:
+    """Everything between "here is a PDF" and "here is the masked PDF".
+
+    Shared by /mask, /mask/batch, the queue worker and /mask/inline, so all of
+    them make the same decisions. Raises MaskFailure for a resume that must
+    not be reported as masked.
+
+    Steps beyond the redaction itself:
+
+      * Hidden contact details. A known phone/email (from the Contact record
+        or the caller) that is not in the text layer may be in an image -- a
+        header banner, a pasted screenshot -- or in text converted to
+        outlines. Such pages are OCR'd for it, so it can be redacted out of
+        the pixels like a scanned resume. A value still not found anywhere is
+        reported in `review`, not silently passed: the resume usually just
+        does not contain it, but a recruiter should look.
+      * Leak guard. After masking, the output is searched for every value
+        that was meant to go. Anything still readable fails the resume and
+        nothing is uploaded.
+    """
+    pdf_bytes, ocr_pages, ocr_error = _ocr_if_scanned(pdf_bytes, contact_strings)
+    if ocr_error:
+        raise MaskFailure(ocr_error)
+
+    wanted, found, hiding = _find_known(pdf_bytes, contact_strings)
+    if hiding and ocr.available():
+        pdf_bytes, _, _ = ocr.ensure_text_layer(pdf_bytes, contact_strings, force=hiding)
+        ocr_pages += len(hiding)
+        wanted, found, _ = _find_known(pdf_bytes, contact_strings)
+    review = _review_kinds(set(wanted) - found)
+
+    seen: set[str] = set()
+    mask_strings: list[str] = []
+    for s in list(contact_strings) + detect_pii(pdf_bytes):
+        if s and s not in seen:
+            seen.add(s)
+            mask_strings.append(s)
+    if not mask_strings and not allow_no_pii:
+        raise MaskFailure("No PII strings to mask.")
+
+    report: dict = {}
+    try:
+        masked_bytes, hits = mask.mask_pdf_bytes(
+            pdf_bytes, mask_strings,
+            watermark_png=watermark_png, watermark_text=watermark_text, report=report)
+    except mask.EncryptedPdfError as e:
+        raise MaskFailure(str(e)) from e
+
+    _, still, _ = _find_known(masked_bytes, mask_strings)
+    if still:
+        logger.warning("post-mask check: %d value(s) still readable", len(still))
+        raise MaskFailure(_STILL_VISIBLE)
+
+    notes = []
+    if review:
+        notes.append("The candidate's " + " and ".join(review) + " could not be found in the "
+                     "resume; please check the masked copy.")
+    if watermark_png and not report.get("watermark_stamped"):
+        notes.append("The client's watermark image could not be read (use a PNG or JPEG), "
+                     "so no watermark was stamped.")
+    return {
+        "bytes": masked_bytes, "hits": hits, "ocr_pages": ocr_pages, "review": review,
+        "images_removed": report.get("images_removed", 0),
+        "watermark_stamped": bool(report.get("watermark_stamped")),
+        "detail": " ".join(notes) or None,
+    }
 
 
 def _mask_one(req: MaskRequest, sf) -> MaskResponse:
@@ -421,28 +565,20 @@ def _mask_one(req: MaskRequest, sf) -> MaskResponse:
             return MaskResponse(status="error", detail=f"Could not convert {ext} resume to PDF: {e}"[:300],
                                  job_applicant_name=ja_name)
 
-    # 2) Determine PII to mask, from two sources that are always MERGED, never
-    #    either/or:
+    # 2) PII to mask comes from two sources that are always MERGED, never
+    #    either/or (see _mask_document):
     #
     #    a) structured values -- the candidate's Phone/Email. Either the
     #       caller sent them (MassMaskingController reads the Contact in Apex
-    #       and puts them in mask_strings, which is authoritative, so we skip
-    #       our own lookup and save the SOQL round-trip), or we resolve the
-    #       Contact ourselves. Needed because some resume templates (e.g.
-    #       Microsoft's built-in "Contoso" template, which puts the phone and
-    #       email in a Word content control) extract with that contact info
-    #       silently blank or garbled -- confirmed against real candidates --
-    #       so a text scan alone would leave it completely unmasked even
-    #       though it sits right there, correct, on the Contact record.
+    #       and puts them in mask_strings), or we resolve the Contact
+    #       ourselves. Needed because some resume templates (e.g. Microsoft's
+    #       built-in "Contoso" template, which puts the phone and email in a
+    #       Word content control) extract with that contact info silently
+    #       blank or garbled -- confirmed against real candidates.
     #
     #    b) detect_pii() over the resume's own text, which catches PII the
     #       record doesn't have: a second email or a phone written only in the
     #       document.
-    #
-    #    Supplied strings used to REPLACE both sources rather than merge with
-    #    them, which quietly turned (b) off for exactly the callers most likely
-    #    to care about accuracy. Merging is safe now that detection is
-    #    precision-first (see app/pii.py) and no longer invents PII.
     if req.mask_strings:
         contact_strings = list(req.mask_strings)
     else:
@@ -451,70 +587,77 @@ def _mask_one(req: MaskRequest, sf) -> MaskResponse:
         if contact_id:
             contact_strings = sf_client.fetch_contact_pii_strings(contact_id, sf=sf)
 
-    #    A resume that is a picture has no text for any of the above to find.
-    #    Give it one first (app/ocr.py), told the known values so a reading a
-    #    character off still lands on them.
-    pdf_bytes, ocr_pages, ocr_error = _ocr_if_scanned(pdf_bytes, contact_strings)
-    if ocr_error:
-        return MaskResponse(status="error", detail=ocr_error, job_applicant_name=ja_name)
-
-    seen: set[str] = set()
-    mask_strings = []
-    for s in contact_strings + detect_pii(pdf_bytes):
-        if s and s not in seen:
-            seen.add(s)
-            mask_strings.append(s)
-    if not mask_strings and not generated:
-        return MaskResponse(status="error", detail="No PII strings to mask.", job_applicant_name=ja_name)
-
     # 3) Resolve the client watermark image, in priority order:
     #    a) inline base64 (caller sent it directly, no extra round-trip)
-    #    b) Salesforce File lookup, against account_id if passed, else auto-resolved
-    #       from the Job Applicant's own Account lookup (SCSCHAMPS__Account__c) —
-    #       best-effort, falls through to the global/text watermark if it can't resolve.
+    #    b) Salesforce File on the client's Account (account_id if passed,
+    #       else the Job Applicant's own Account lookup), then the org-wide
+    #       one -- never another client's (see sf_client.fetch_watermark).
+    #    A failure to READ it is not "no watermark": a client that has one
+    #    must not get an unbranded resume reported as ok. A Salesforce blip
+    #    is re-raised so with_session() can ride it out; anything else fails
+    #    this resume.
     watermark_png = None
-    watermark_used = "none"
+    watermark_source = "none"
     if req.watermark_base64:
         try:
             watermark_png = base64.b64decode(req.watermark_base64, validate=True)
-            watermark_used = "image:inline_base64"
+            watermark_source = "image:inline_base64"
         except (binascii.Error, ValueError):
             return MaskResponse(status="error", detail="watermark_base64 is not valid base64.",
                                  job_applicant_name=ja_name)
     else:
         account_id = req.account_id or sf_client.resolve_account_id(req.job_applicant_id, sf=sf)
         try:
-            watermark_png = sf_client.fetch_watermark_png(account_id=account_id, sf=sf)
-            if watermark_png:
-                watermark_used = f"image:account_{account_id}" if account_id else "image:global"
-        except Exception:
-            watermark_png = None
+            found = sf_client.fetch_watermark(account_id=account_id, sf=sf)
+        except sf_client.SESSION_EXPIRED_ERRORS:
+            raise
+        except Exception as e:
+            if sf_client.is_transient(e):
+                raise
+            return MaskResponse(status="error", job_applicant_name=ja_name,
+                                detail=f"Could not read the client's watermark from Salesforce: {e}"[:300])
+        if found:
+            watermark_png, scope = found
+            watermark_source = f"image:account_{account_id}" if scope == "account" else "image:global"
 
-    # 4) True-redact the PII strings (phone/email only), then overlay watermark
-    masked_bytes, hits = mask.mask_pdf_bytes(
-        pdf_bytes, mask_strings,
-        watermark_png=watermark_png,
-        watermark_text=req.watermark_text,
-    )
+    # 4) Redact, verify, watermark.
+    try:
+        result = _mask_document(pdf_bytes, contact_strings, watermark_png, req.watermark_text,
+                                allow_no_pii=generated)
+    except MaskFailure as e:
+        return MaskResponse(status="error", detail=str(e), job_applicant_name=ja_name)
 
     # 5) Upload masked PDF back to Salesforce
     filename = f"masked_{req.job_applicant_id}.pdf"
-    new_id = sf_client.upload_masked_pdf(req.job_applicant_id, masked_bytes, filename, sf=sf)
+    new_id = sf_client.upload_masked_pdf(req.job_applicant_id, result["bytes"], filename, sf=sf)
 
     return MaskResponse(
         status="ok",
         masked_content_version_id=new_id,
-        redacted_regions=hits,
-        watermark_used=watermark_used,
+        redacted_regions=result["hits"],
+        watermark_used=watermark_source if result["watermark_stamped"] else "none",
+        detail=result["detail"],
         job_applicant_name=ja_name,
         masked_file_url=sf_client.masked_file_url(new_id, sf=sf),
         generated_from_template=generated,
-        ocr_pages=ocr_pages,
+        ocr_pages=result["ocr_pages"],
+        review=result["review"],
+        images_removed=result["images_removed"],
     )
 
 
-@app.post("/mask", response_model=MaskResponse, dependencies=[Depends(require_api_key)])
-def mask_endpoint(req: MaskRequest) -> MaskResponse:
+@app.post("/mask", response_model=MaskResponse)
+def mask_endpoint(req: MaskRequest, claims: dict | None = Depends(page_or_api_key)) -> MaskResponse:
+    if not page_auth.allows(claims, req.job_applicant_id):
+        return MaskResponse(status="error", detail=_forbidden([req.job_applicant_id]))
+    try:
+        return _mask_endpoint(req)
+    except Exception as e:                       # never a bare 500 for one resume
+        logger.exception("/mask failed")
+        return MaskResponse(status="error", detail=f"{type(e).__name__}: {e}"[:300])
+
+
+def _mask_endpoint(req: MaskRequest) -> MaskResponse:
     # No creds_configured() pre-check here -- it used to gate this call, but
     # creds_configured() swallows UnknownClientError into a plain bool, which
     # made an unregistered client_key report the generic "not configured"
@@ -565,8 +708,9 @@ async def _queue_if_too_large(req: BatchMaskRequest) -> BatchMaskResponse | None
                f"a time. Poll GET /mask/jobs/{job_id} for progress.")
 
 
-@app.post("/mask/batch", response_model=BatchMaskResponse, dependencies=[Depends(require_api_key)])
-async def mask_batch_endpoint(req: BatchMaskRequest) -> BatchMaskResponse:
+@app.post("/mask/batch", response_model=BatchMaskResponse)
+async def mask_batch_endpoint(req: BatchMaskRequest,
+                              claims: dict | None = Depends(page_or_api_key)) -> BatchMaskResponse:
     """Mask many Job Applicants in one call, one shared Salesforce session/org.
 
     Each item is independent: one item's Salesforce/PDF error is captured in its
@@ -589,6 +733,9 @@ async def mask_batch_endpoint(req: BatchMaskRequest) -> BatchMaskResponse:
     that expect results inline keep getting them until this is deliberately
     turned on.
     """
+    outside = [i.job_applicant_id for i in req.items if not page_auth.allows(claims, i.job_applicant_id)]
+    if outside:
+        return BatchMaskResponse(status="error", detail=_forbidden(outside))
     handoff = await _queue_if_too_large(req)
     if handoff is not None:
         return handoff
@@ -724,7 +871,7 @@ async def mask_batch_async_endpoint(req: BatchMaskRequest) -> AsyncSubmitRespons
 
 
 @app.get("/mask/jobs/{job_id}", response_model=AsyncJobResponse,
-         dependencies=[Depends(require_api_key)])
+         dependencies=[Depends(page_or_api_key)])
 async def mask_job_status_endpoint(job_id: str) -> AsyncJobResponse:
     """Progress and per-item results for a queued batch.
 
@@ -770,40 +917,32 @@ def mask_inline_endpoint(req: InlineMaskRequest) -> InlineMaskResponse:
     except (binascii.Error, ValueError):
         return InlineMaskResponse(status="error", detail="resume_base64 is not valid base64.")
 
-    try:
-        pdf_bytes, _, ocr_error = _ocr_if_scanned(pdf_bytes, req.mask_strings or [])
-    except Exception as e:
-        return InlineMaskResponse(status="error", detail=f"Masking failed: {e}"[:300])
-    if ocr_error:
-        return InlineMaskResponse(status="error", detail=ocr_error)
-
-    mask_strings = req.mask_strings if req.mask_strings else detect_pii(pdf_bytes)
-    if not mask_strings:
-        return InlineMaskResponse(status="error", detail="No PII strings to mask.")
-
     watermark_png = None
-    watermark_used = "none"
     if req.watermark_base64:
         try:
             watermark_png = base64.b64decode(req.watermark_base64, validate=True)
-            watermark_used = "image:inline_base64"
         except (binascii.Error, ValueError):
             return InlineMaskResponse(status="error", detail="watermark_base64 is not valid base64.")
 
+    # Same pipeline as /mask: supplied strings are MERGED with detection, not
+    # used instead of it -- this endpoint was the last one still replacing.
     try:
-        masked_bytes, hits = mask.mask_pdf_bytes(
-            pdf_bytes, mask_strings,
-            watermark_png=watermark_png,
-            watermark_text=req.watermark_text,
-        )
+        result = _mask_document(pdf_bytes, list(req.mask_strings or []),
+                                watermark_png, req.watermark_text)
+    except MaskFailure as e:
+        return InlineMaskResponse(status="error", detail=str(e))
     except Exception as e:
         return InlineMaskResponse(status="error", detail=f"Masking failed: {e}"[:300])
 
+    stamped = result["watermark_stamped"]
     return InlineMaskResponse(
         status="ok",
-        masked_pdf_base64=base64.b64encode(masked_bytes).decode("ascii"),
-        redacted_regions=hits,
-        watermark_used=watermark_used,
+        masked_pdf_base64=base64.b64encode(result["bytes"]).decode("ascii"),
+        redacted_regions=result["hits"],
+        watermark_used=("image:inline_base64" if watermark_png else "text") if stamped else "none",
+        detail=result["detail"],
+        review=result["review"],
+        images_removed=result["images_removed"],
     )
 
 
@@ -851,7 +990,7 @@ def admin_delete_client(client_key: str) -> AdminActionResponse:
 
 
 @app.post("/clients/self-register", response_model=AdminActionResponse,
-         dependencies=[Depends(require_api_key)])
+         dependencies=[Depends(page_or_api_key)])
 def self_register_client(req: SelfRegisterRequest) -> AdminActionResponse:
     """Client-facing registration: a Salesforce org submits its own Connected
     App credentials directly (e.g. from the /popup 'Connect your org' form),
@@ -896,10 +1035,31 @@ class WatermarkContextResponse(BaseModel):
     detail: str | None = None
 
 
-@app.get("/watermark/context", response_model=WatermarkContextResponse,
-         dependencies=[Depends(require_api_key)])
+def _accounts_for(ids: list[str], sf) -> list[str]:
+    """Distinct client Accounts of up to 25 Job Applicants."""
+    seen: list[str] = []
+    for ja_id in ids[:25]:
+        try:
+            acct = sf_client.resolve_account_id(ja_id, sf=sf)
+        except Exception:
+            acct = None
+        if acct and acct not in seen:
+            seen.append(acct)
+    return seen
+
+
+def _page_accounts(claims: dict | None, sf) -> list[str] | None:
+    """The Accounts a page token may touch: those of the records it was opened
+    for. None means unrestricted (the API key, or a legacy no-selection page)."""
+    if claims is None or not claims.get("ids"):
+        return None
+    return _accounts_for(claims["ids"], sf)
+
+
+@app.get("/watermark/context", response_model=WatermarkContextResponse)
 def watermark_context(job_applicant_ids: str = "", account_id: str = "",
-                      client_key: str | None = None) -> WatermarkContextResponse:
+                      client_key: str | None = None,
+                      claims: dict | None = Depends(page_or_api_key)) -> WatermarkContextResponse:
     """Which client Account a watermark upload is for, plus its current status.
 
     The frontend should never make someone type an Account Id it can work out
@@ -919,24 +1079,21 @@ def watermark_context(job_applicant_ids: str = "", account_id: str = "",
             sf_client.SalesforceAuthenticationError) as e:
         return WatermarkContextResponse(status="error", detail=str(e))
 
+    allowed = _page_accounts(claims, sf)
     resolved: list[str] = []
     resolved_from = "none"
     if account_id.strip():
+        if allowed is not None and account_id.strip() not in allowed:
+            return WatermarkContextResponse(
+                status="error", detail="That Account is not one of the selected profiles' clients.")
         resolved = [account_id.strip()]
         resolved_from = "supplied"
     elif job_applicant_ids.strip():
         # Bounded: the panel only needs to know which client(s) are in play,
         # and a 200-record selection should not mean 200 SOQL round-trips.
-        ids = [x for x in re.split(r"[\s,;]+", job_applicant_ids) if x][:25]
-        seen: set[str] = set()
-        for ja_id in ids:
-            try:
-                acct = sf_client.resolve_account_id(ja_id, sf=sf)
-            except Exception:
-                acct = None
-            if acct and acct not in seen:
-                seen.add(acct)
-                resolved.append(acct)
+        ids = [x for x in re.split(r"[\s,;]+", job_applicant_ids)
+               if x and page_auth.allows(claims, x)][:25]
+        resolved = _accounts_for(ids, sf)
         resolved_from = "job_applicant" if resolved else "unresolved"
 
     primary = resolved[0] if len(resolved) == 1 else None
@@ -962,7 +1119,7 @@ class WatermarkStatusResponse(BaseModel):
 
 
 @app.get("/watermark/status", response_model=WatermarkStatusResponse,
-         dependencies=[Depends(require_api_key)])
+         dependencies=[Depends(page_or_api_key)])
 def watermark_status(account_id: str = "", client_key: str | None = None) -> WatermarkStatusResponse:
     """Is a watermark image configured, and at what scope?
 
@@ -981,14 +1138,19 @@ def watermark_status(account_id: str = "", client_key: str | None = None) -> Wat
         bytes=info["bytes"], detail=info.get("detail"))
 
 
-@app.post("/watermark/upload", response_model=WatermarkUploadResponse,
-         dependencies=[Depends(require_api_key)])
+#: Largest watermark upload accepted. A logo is tens of kilobytes; the cap is
+#: there so a 40 MB photo cannot be stored and then decoded for every resume.
+WATERMARK_MAX_BYTES = 5 * 1024 * 1024
+
+
+@app.post("/watermark/upload", response_model=WatermarkUploadResponse)
 async def watermark_upload(
     account_id: str = Form(..., description="Salesforce Account Id."),
     file: UploadFile = File(..., description="Watermark image (PNG/JPEG)."),
     client_key: str | None = Form(
         default=None,
         description="Which registered Salesforce client/org (SF_CLIENTS_JSON) owns this account."),
+    claims: dict | None = Depends(page_or_api_key),
 ) -> WatermarkUploadResponse:
     """Upload a custom watermark image for a client account.
 
@@ -1008,13 +1170,26 @@ async def watermark_upload(
             sf_client.SalesforceAuthenticationError) as e:
         return WatermarkUploadResponse(status="error", detail=str(e))
 
+    # A page token may only change the watermark of a client whose profiles it
+    # was opened for -- otherwise anyone holding one could brand any client.
+    allowed = await asyncio.to_thread(_page_accounts, claims, sf)
+    if allowed is not None and account_id.strip() not in allowed:
+        return WatermarkUploadResponse(
+            status="error", detail="That Account is not one of the selected profiles' clients.")
+
     contents = await file.read()
     if not contents:
         return WatermarkUploadResponse(status="error", detail="Empty file.")
+    if len(contents) > WATERMARK_MAX_BYTES:
+        return WatermarkUploadResponse(status="error", detail="Image is larger than 5 MB.")
 
-    # Validate it's an image
+    # Validate it's an image -- and one that will actually stamp. The magic
+    # bytes alone let through a CMYK or otherwise odd file that decoded to
+    # nothing at mask time, with the resume still reported as watermarked.
     if not contents.startswith(b"\x89PNG") and not contents.startswith(b"\xff\xd8"):
         return WatermarkUploadResponse(status="error", detail="Only PNG/JPEG images are supported.")
+    if mask.prepare_watermark(contents) is None:
+        return WatermarkUploadResponse(status="error", detail="The image could not be decoded.")
 
     filename = file.filename or "watermark.png"
     try:
@@ -1067,6 +1242,61 @@ def _ids_from_any_param(request: Request) -> str:
     return ";".join(found)
 
 
+class LaunchTokenRequest(BaseModel):
+    job_applicant_ids: list[str] | str = Field(
+        ..., description="The Job Applicants the page is being opened for (list, or ';'-joined).")
+
+
+class LaunchTokenResponse(BaseModel):
+    status: str
+    token: str | None = None
+    expires_in: int = 0
+    detail: str | None = None
+
+
+@app.post("/page/launch-token", response_model=LaunchTokenResponse,
+          dependencies=[Depends(require_api_key)])
+def page_launch_token(req: LaunchTokenRequest) -> LaunchTokenResponse:
+    """A page token for opening the masking page on these records.
+
+    Called server-to-server by Salesforce (MassMaskingController, through the
+    Named Credential that carries X-API-Key), which appends it to the page URL
+    as `pt`. Only someone Salesforce let open the page then holds one -- see
+    app/page_auth.py.
+    """
+    raw = req.job_applicant_ids
+    ids = raw if isinstance(raw, list) else re.split(r"[\s,;]+", raw or "")
+    ids = [i.strip() for i in ids if i and _SF_ID_RE.match(i.strip())]
+    if not ids:
+        return LaunchTokenResponse(status="error", detail="No valid Job Applicant Ids.")
+    return LaunchTokenResponse(status="ok", token=page_auth.mint(ids, launched=True),
+                               expires_in=page_auth.ttl_seconds())
+
+
+_LAUNCH_REQUIRED_HTML = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Open from Salesforce</title>
+<style>body{font-family:system-ui,sans-serif;background:#f5f7fa;color:#1a1a2e;padding:40px}
+.card{max-width:520px;margin:auto;background:#fff;border:1px solid #e2e6ef;border-radius:10px;padding:24px}</style>
+</head><body><div class="card"><h2>Open this page from Salesforce</h2>
+<p>This link has expired or was not issued by Salesforce. Select the profiles in
+Salesforce and click the masking button again.</p></div></body></html>"""
+
+
+def _page_token_for(request: Request, ids: list[str]) -> tuple[str | None, list[str] | None]:
+    """(token, ids) for a page load, or (None, None) when the page must refuse.
+
+    A valid launch token (`pt`) wins and its ids are the selection. Without
+    one, a token is minted for the URL's own ids -- unless
+    MASK_PAGE_REQUIRE_LAUNCH_TOKEN is on, in which case the page refuses.
+    """
+    claims = page_auth.verify(request.query_params.get("pt"))
+    if claims is not None and claims.get("launch"):
+        return request.query_params.get("pt"), claims["ids"]
+    if page_auth.launch_token_required():
+        return None, None
+    return page_auth.mint(ids, launched=False), ids
+
+
 @app.get("/candidate/MaskProfileIndex", response_class=HTMLResponse)
 # The org's own consoles disagree about this path: two of the three Aura
 # controllers that launch masking open /candidate/MaskMultipleProfileIndex
@@ -1104,8 +1334,14 @@ def candidate_mask_profile_index(request: Request, sfjobapplicantid: str = "", u
     # unchanged) -- but what's ALREADY saved (non-secret: is something
     # configured, and which host) is real, useful state the page should
     # show on load instead of a blank form implying nothing is set.
-    settings_status = sf_client.default_credentials_status()
     prefill = (sfjobapplicantid or ids or "").strip() or _ids_from_any_param(request)
+    token, token_ids = _page_token_for(
+        request, [i for i in re.split(r"[\s,;]+", prefill) if i])
+    if token_ids is None:
+        return HTMLResponse(_LAUNCH_REQUIRED_HTML, status_code=403)
+    if token_ids and request.query_params.get("pt"):
+        prefill = ";".join(token_ids)          # a launch token's selection wins
+    settings_status = sf_client.default_credentials_status()
     ctx = {
         "uname": uname.strip() or os.environ.get("SF_USERNAME", "").strip(),
         "prefill_ids": prefill,
@@ -1115,7 +1351,9 @@ def candidate_mask_profile_index(request: Request, sfjobapplicantid: str = "", u
         # needing the server's logs, which do not record query strings.
         "received_params": ",".join(sorted(request.query_params.keys())),
         "org_url": sfURL or orgUrl,
-        "api_key": os.environ.get("MASK_API_KEY", "").strip(),
+        # Never the API key itself: this page is served to anyone who loads
+        # the URL. A scoped, expiring token instead (app/page_auth.py).
+        "page_token": token or "",
         "settings_configured": settings_status["configured"],
         "settings_login_host": settings_status["login_host"],
         "settings_has_client_credentials": settings_status["has_client_credentials"],
@@ -1125,7 +1363,7 @@ def candidate_mask_profile_index(request: Request, sfjobapplicantid: str = "", u
 
 
 @app.get("/candidate/settings", response_model=CandidateSettingsStatusResponse,
-        dependencies=[Depends(require_api_key)])
+        dependencies=[Depends(page_or_api_key)])
 def candidate_settings_status() -> CandidateSettingsStatusResponse:
     """Non-destructive check for whether a Settings-tab save actually
     persisted -- never returns the password or Consumer Secret, only
@@ -1139,7 +1377,7 @@ def candidate_settings_status() -> CandidateSettingsStatusResponse:
 
 
 @app.post("/candidate/settings", response_model=CandidateSettingsResponse,
-         dependencies=[Depends(require_api_key)])
+         dependencies=[Depends(page_or_api_key)])
 def candidate_settings(req: CandidateSettingsRequest) -> CandidateSettingsResponse:
     """Save the default (no client_key) Salesforce connection's
     password/security-token and optional Connected App Consumer Key/Secret,
@@ -1165,7 +1403,7 @@ def candidate_settings(req: CandidateSettingsRequest) -> CandidateSettingsRespon
 
 
 @app.delete("/candidate/settings", response_model=CandidateSettingsResponse,
-           dependencies=[Depends(require_api_key)])
+           dependencies=[Depends(page_or_api_key)])
 def candidate_settings_delete() -> CandidateSettingsResponse:
     """Clear the default-connection override, reverting to the static SF_*
     env vars. The DB override always wins over env vars while it exists, so
@@ -1185,21 +1423,21 @@ def candidate_settings_delete() -> CandidateSettingsResponse:
 
 
 @app.get("/popup", response_class=HTMLResponse)
-def popup_page() -> HTMLResponse:
+def popup_page(request: Request) -> HTMLResponse:
     """HTML popup page for Salesforce embed (Lightning Component / iframe).
 
     Shows: watermark upload form, job applicants table, Mask Profile button.
     Was returning a bare str, which FastAPI JSON-encodes by default (content-type
     application/json) -- the iframe would render escaped JSON text, not the page.
 
-    The API key (if MASK_API_KEY is set) is templated in here server-side so the
-    page's own fetch() calls to /mask and /watermark/upload authenticate. Trust
-    boundary: only Salesforce-authenticated users viewing this Lightning page can
-    reach this HTML in the first place; the key still blocks blind internet abuse
-    of the bare Railway URL.
+    It used to have MASK_API_KEY templated into it -- and it is served without
+    authentication, so anyone loading the URL got the key. It now carries a
+    page token (app/page_auth.py) like the masking page does.
     """
-    api_key = os.environ.get("MASK_API_KEY", "").strip()
-    html = _POPUP_HTML.replace("__MASK_API_KEY__", api_key)
+    token, _ = _page_token_for(request, [])
+    if token is None and page_auth.launch_token_required():
+        return HTMLResponse(_LAUNCH_REQUIRED_HTML, status_code=403)
+    html = _POPUP_HTML.replace("__PAGE_TOKEN__", token or "")
     return HTMLResponse(content=html)
 
 
@@ -1304,8 +1542,8 @@ _POPUP_HTML = """<!DOCTYPE html>
 
 <script>
 const SF = window.location.origin;
-const API_KEY = "__MASK_API_KEY__";  // server-templated; empty string when MASK_API_KEY unset
-const authHeaders = API_KEY ? {'X-API-Key': API_KEY} : {};
+const PAGE_TOKEN = "__PAGE_TOKEN__";  // server-templated, short-lived; never the API key
+const authHeaders = PAGE_TOKEN ? {'X-Page-Token': PAGE_TOKEN} : {};
 
 // Connect Your Org (self-service credential registration)
 document.getElementById('connect-org-btn').addEventListener('click', async () => {

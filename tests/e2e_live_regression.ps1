@@ -129,6 +129,15 @@ Test-Case "GET /candidate/MaskProfileIndex renders the real Salesforce-embedded 
     return $ok, "status=$($r.Status)"
 }
 
+if ($ApiKey) {
+    Test-Case "Neither browser page carries the API key (they get a page token)" {
+        $a = Invoke-Api GET "/popup"
+        $b = Invoke-Api GET "/candidate/MaskProfileIndex?ids=a0X000000000777"
+        $ok = ($a.Raw -notlike "*$ApiKey*") -and ($b.Raw -notlike "*$ApiKey*")
+        return $ok, "popup=$($a.Status) page=$($b.Status)"
+    }
+}
+
 Test-Case "GET /candidate/MaskProfileIndex prefills ids from the ?ids= query param" {
     $r = Invoke-Api GET "/candidate/MaskProfileIndex?ids=a0X000000000777"
     $ok = $r.Status -eq 200 -and $r.Raw -like "*a0X000000000777*"

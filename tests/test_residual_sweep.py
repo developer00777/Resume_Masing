@@ -31,7 +31,7 @@ import re
 import sys
 from pathlib import Path
 
-import fitz
+import pymupdf as fitz
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

@@ -112,7 +112,26 @@ org are Aura, which is why those can be pasted.)
 Nothing is baked into the bundle except `BASE_URL` at the top of
 `massMasking.js`, which is the only line to change if the service moves.
 
-## 5. Known gap in the test class
+## 5. Launch tokens (deploy Apex + LWC, then turn enforcement on)
+
+The masking page used to have the service's `MASK_API_KEY` written into it, and
+the page is served to anyone who loads its URL — so anyone could read the key
+and, for example, replace any client's watermark. The page now gets a
+short-lived token scoped to the selected Job Applicants instead, sent as
+`X-Page-Token`.
+
+`generatemassmasking()` asks the service for that token server-to-server
+(`POST callout:Resume_Masking_Service/page/launch-token`, authenticated by the
+Named Credential's `X-API-Key`), and the LWC appends it to the page URL as
+`pt`. Until this Apex and LWC are deployed, the service mints a token itself
+when the page loads, so nothing breaks — but that fallback is open to anyone
+who loads the URL. After deploying both:
+
+1. Mask one selection from Salesforce and check that the page URL carries `&pt=`.
+2. Set `MASK_PAGE_REQUIRE_LAUNCH_TOKEN=1` on the service (Railway). From then
+   on the page and `/popup` only open from the Salesforce button.
+
+## 6. Known gap in the test class
 
 `MassMaskingControllerTest` does no DML, because `SCSCHAMPS__Job_Applicant__c`
 is a managed-package object whose required fields cannot be known from outside

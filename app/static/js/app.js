@@ -2,7 +2,9 @@
   "use strict";
 
   var ctx = window.APP_CTX || {};
-  var authHeaders = ctx.api_key ? { "X-API-Key": ctx.api_key } : {};
+  // A short-lived, record-scoped page token -- never the API key, which this
+  // page used to carry in plain sight (see app/page_auth.py).
+  var authHeaders = ctx.page_token ? { "X-Page-Token": ctx.page_token } : {};
 
   // The Mask Profile tab's setup below runs before the User Settings tab's
   // (script order), and an uncaught error partway through would abort the
@@ -66,9 +68,18 @@
       var link = url
         ? '<a href="' + escapeAttr(url) + '" target="_blank" rel="noopener noreferrer">Open in Salesforce</a>'
         : '<span class="text-muted">&mdash;</span>';
+      // "Masked, but check": a contact detail on the record was not found in
+      // the resume, or the watermark could not be stamped. Shown, not hidden
+      // behind a green badge.
+      var note = r.result && r.result.detail;
+      var check = ok && ((r.result.review && r.result.review.length) || note);
+      var badge = ok
+        ? '<span class="status-badge ' + (check ? "error" : "ok") + '">' + (check ? "Masked — check" : "Masked") + "</span>"
+        : '<span class="status-badge error">Failed</span>';
       tr.innerHTML =
         "<td>" + escapeHtml(displayId) + "</td>" +
-        '<td><span class="status-badge ' + (ok ? "ok" : "error") + '">' + (ok ? "Masked" : "Failed") + "</span></td>" +
+        "<td>" + badge +
+          (note ? '<div class="small text-muted mt-1">' + escapeHtml(note) + "</div>" : "") + "</td>" +
         "<td>" + (ok ? link : '<span class="text-muted">&mdash;</span>') + "</td>";
       statusBody.appendChild(tr);
     });
@@ -156,8 +167,8 @@
         if (resp.status === 401 || resp.status === 403) {
           maskSummary.classList.add("summary-error");
           maskSummary.textContent =
-            "This page's session is out of date, so masking was not attempted. "
-            + "Reload the page (Ctrl+Shift+R) and try again.";
+            "This page's session has expired, so masking was not attempted. "
+            + "Open the masking page again from Salesforce and retry.";
           setMaskBusy(false);
           return;
         }
@@ -391,7 +402,7 @@
           if (data.configured) {
             wmSetStatus("alert-success",
               "<strong>Watermark configured</strong> (" + escapeHtml(data.scope) +
-              (data.scope === "global" ? " fallback, used by every client" : " specific") +
+              (data.scope === "global" ? " fallback, used by clients without their own" : " specific") +
               ", " + data.bytes + " bytes). It is stamped in the centre of every page.");
           } else {
             wmSetStatus("alert-secondary",

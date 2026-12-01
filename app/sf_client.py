@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from typing import Callable, TypeVar
 
@@ -1008,22 +1009,59 @@ def fetch_resume_pdf(job_applicant_id: str, sf: Salesforce | None = None) -> tup
 _WATERMARK_TITLE = "ResumeWatermark"
 
 
-def fetch_watermark_png(account_id: str | None = None,
-                        sf: Salesforce | None = None) -> bytes | None:
-    """Fetch the client's custom watermark image from Salesforce.
+#: Account record Ids all start with this key prefix.
+_ACCOUNT_PREFIX = "001"
+
+#: Downloaded watermark images, keyed by (instance, account_id), for this many
+#: seconds. A batch for one client asks for the same logo once per resume --
+#: two or three SOQL queries and a download each time. An upload through this
+#: service clears the cache at once; one made directly in Salesforce is picked
+#: up within the TTL.
+_WATERMARK_CACHE_TTL = float(os.environ.get("WATERMARK_CACHE_TTL", "120"))
+_watermark_cache: dict[tuple[str, str | None], tuple[float, tuple[bytes, str] | None]] = {}
+_watermark_cache_lock = threading.Lock()
+
+
+def invalidate_watermark_cache() -> None:
+    with _watermark_cache_lock:
+        _watermark_cache.clear()
+
+
+def fetch_watermark(account_id: str | None = None,
+                    sf: Salesforce | None = None) -> tuple[bytes, str] | None:
+    """The watermark image for a client, and where it came from.
+
+    Returns (image_bytes, scope) -- scope "account" for a file on the client's
+    own Account, "global" for the org-wide one -- or None.
 
     Resolution:
       1. File titled 'ResumeWatermark' linked to the Account (per-client).
-      2. Global file titled 'ResumeWatermark' (org-wide fallback).
-      3. Returns None if neither found → falls back to text watermark in mask.py.
+      2. The org-wide one: a 'ResumeWatermark' file linked to NO Account.
 
-    Self-serve upload: sales/admin uploads a PNG via POST /watermark/upload
-    or directly in Salesforce as a File on the Account record titled 'ResumeWatermark'.
+    Step 2 used to take the newest 'ResumeWatermark' file anywhere in the org.
+    Every per-client upload carries that same title, so for a client with no
+    watermark of its own "global" meant "whichever OTHER client uploaded
+    most recently", and that client's logo was stamped on this client's
+    resumes -- reported as this client's own. A file attached to any Account
+    belongs to that client and is never used for anyone else.
     """
     sf = sf or connect()
+    key = (str(getattr(sf, "sf_instance", "")), account_id or None)
+    now = time.monotonic()
+    with _watermark_cache_lock:
+        cached = _watermark_cache.get(key)
+    if cached and now - cached[0] < _WATERMARK_CACHE_TTL:
+        return cached[1]
+    found = _fetch_watermark_uncached(account_id, sf)
+    with _watermark_cache_lock:
+        _watermark_cache[key] = (now, found)
+    return found
+
+
+def _fetch_watermark_uncached(account_id: str | None, sf: Salesforce) -> tuple[bytes, str] | None:
     title = _WATERMARK_TITLE
 
-    # 1) Per-client: look for watermark file on the Account
+    # 1) Per-client: the watermark file on the Account itself.
     if account_id:
         safe_id = _safe_id(account_id, "account_id")
         links = sf.query(
@@ -1038,17 +1076,32 @@ def fetch_watermark_png(account_id: str | None = None,
                 "AND IsLatest = true ORDER BY CreatedDate DESC LIMIT 1")
             recs = res.get("records", [])
             if recs:
-                return _download_version_data(sf, recs[0]["VersionData"])
+                return _download_version_data(sf, recs[0]["VersionData"]), "account"
 
-    # 2) Global fallback: any ContentVersion with this title
+    # 2) Org-wide: a 'ResumeWatermark' that no client Account owns.
     res = sf.query(
-        "SELECT Id, VersionData FROM ContentVersion "
-        f"WHERE Title = '{title}' AND IsLatest = true ORDER BY CreatedDate DESC LIMIT 1")
+        "SELECT Id, VersionData, ContentDocumentId FROM ContentVersion "
+        f"WHERE Title = '{title}' AND IsLatest = true ORDER BY CreatedDate DESC LIMIT 50")
     recs = res.get("records", [])
-    if recs:
-        return _download_version_data(sf, recs[0]["VersionData"])
-
+    if not recs:
+        return None
+    in_list = ",".join(f"'{r['ContentDocumentId']}'" for r in recs)
+    links = sf.query(
+        "SELECT ContentDocumentId, LinkedEntityId FROM ContentDocumentLink "
+        f"WHERE ContentDocumentId IN ({in_list})")
+    owned = {l["ContentDocumentId"] for l in links.get("records", [])
+             if str(l.get("LinkedEntityId") or "").startswith(_ACCOUNT_PREFIX)}
+    for r in recs:
+        if r["ContentDocumentId"] not in owned:
+            return _download_version_data(sf, r["VersionData"]), "global"
     return None
+
+
+def fetch_watermark_png(account_id: str | None = None,
+                        sf: Salesforce | None = None) -> bytes | None:
+    """fetch_watermark() without the scope: just the image bytes, or None."""
+    found = fetch_watermark(account_id=account_id, sf=sf)
+    return found[0] if found else None
 
 
 def upload_watermark_image(account_id: str, image_bytes: bytes,
@@ -1076,6 +1129,7 @@ def upload_watermark_image(account_id: str, image_bytes: bytes,
         "VersionData": encoded,
         "FirstPublishLocationId": account_id,
     })
+    invalidate_watermark_cache()
     return created["id"]
 
 
@@ -1132,13 +1186,9 @@ def watermark_configured(account_id: str | None = None,
     implying one is in use.
     """
     try:
-        if account_id:
-            png = fetch_watermark_png(account_id=account_id, sf=sf)
-            if png:
-                return {"configured": True, "scope": "account", "bytes": len(png)}
-        png = fetch_watermark_png(account_id=None, sf=sf)
-        if png:
-            return {"configured": True, "scope": "global", "bytes": len(png)}
+        found = fetch_watermark(account_id=account_id, sf=sf)
+        if found:
+            return {"configured": True, "scope": found[1], "bytes": len(found[0])}
         return {"configured": False, "scope": "none", "bytes": 0}
     except Exception as e:
         return {"configured": False, "scope": "unknown", "bytes": 0,

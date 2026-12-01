@@ -53,8 +53,7 @@ import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-import fitz
-
+import pymupdf as fitz
 try:
     import cv2
     import numpy as np
@@ -329,7 +328,10 @@ def _drop_native(lines: list[list[tuple]], page: fitz.Page, zoom: float) -> list
     JA-26412 and JA-26296, the matcher then took each hit for a fragment of
     the other word and redacted neither, so the header went out untouched.
     """
-    native = [fitz.Rect(w[:4]) for w in page.get_text("words")]
+    # Native word boxes are in unrotated page space; OCR boxes are in the
+    # rendered (visible) orientation. Compare them in the visible one.
+    rot = page.rotation_matrix
+    native = [fitz.Rect(w[:4]) * rot for w in page.get_text("words")]
     if not native:
         return lines
     out = []
@@ -346,7 +348,20 @@ def _drop_native(lines: list[list[tuple]], page: fitz.Page, zoom: float) -> list
 
 
 def _write_layer(page: fitz.Page, lines: list[list[tuple]], zoom: float) -> int:
+    """Write each OCR word as invisible text over its pixels.
+
+    Everything below is worked out in the page's VISIBLE orientation, which is
+    what was rendered and read. A page with /Rotate set keeps its content in
+    unrotated space, so each word's origin is mapped back with the
+    derotation matrix and the text itself is turned with the rotation
+    matrix's linear part -- measured: that places the invisible word exactly
+    over the visible one at 0, 90, 180 and 270 degrees. Rotated scans used to
+    be skipped outright and always failed as unreadable.
+    """
     count = 0
+    derot = page.derotation_matrix
+    rm = page.rotation_matrix
+    turn = fitz.Matrix(rm.a, rm.b, rm.c, rm.d, 0, 0)
     for line in lines:
         # One size and baseline for the whole line keeps MuPDF reading it as
         # one line, which is what the label walk in app/mask.py relies on.
@@ -362,9 +377,9 @@ def _write_layer(page: fitz.Page, lines: list[list[tuple]], zoom: float) -> int:
             natural = fitz.get_text_length(text, fontname="helv", fontsize=size)
             if natural <= 0 or x1 <= x0:
                 continue
-            origin = fitz.Point(x0, base)
+            origin = fitz.Point(x0, base) * derot
             page.insert_text(origin, text, fontsize=size, fontname="helv", render_mode=3,
-                             morph=(origin, fitz.Matrix((x1 - x0) / natural, 1)))
+                             morph=(origin, fitz.Matrix((x1 - x0) / natural, 1) * turn))
             count += 1
     return count
 
@@ -378,17 +393,25 @@ def _read(gray: "np.ndarray") -> list[tuple]:
         return _merge([a.result(), b.result()])
 
 
-def add_text_layer(doc: fitz.Document, known=()) -> tuple[int, int]:
-    """OCR every image-only page of `doc` in place.
+def add_text_layer(doc: fitz.Document, known=(), force=()) -> tuple[int, int]:
+    """OCR every image-only page of `doc` in place, plus the pages in `force`.
+
+    `force` is page numbers to read even though they have a text layer: the
+    caller found that a known phone/email is not in that layer, and the page
+    has pictures (or outlined text) it could be hiding in. Only words that do
+    not sit on existing text are written (see _drop_native), so a forced page
+    gains a layer exactly where its pixels say something its text does not.
 
     Returns (pages_needing_ocr, pages_given_a_layer). They differ when OCR
     is unavailable or a page could not be read; callers must not treat such
-    a document as masked.
+    a document as masked. Forced pages are not counted as needed -- reading
+    them is a precaution, and failing to is not a reason to refuse the resume.
     """
-    targets = [p for p in doc if p.rotation == 0 and needs_ocr(p)]
-    rotated = [p for p in doc if p.rotation != 0 and needs_ocr(p)]
-    needed = len(targets) + len(rotated)
-    if not needed:
+    required = [p for p in doc if needs_ocr(p)]
+    needed = len(required)
+    numbers = {p.number for p in required}
+    targets = required + [doc[n] for n in sorted(set(force)) if n not in numbers]
+    if not targets:
         return 0, 0
     if not available():
         logger.warning("%d image-only page(s) but OCR is unavailable (tesseract=%r, cv2=%s)",
@@ -405,8 +428,33 @@ def add_text_layer(doc: fitz.Document, known=()) -> tuple[int, int]:
         lines = [_snap(ln, emails, phones) for ln in _lines(words)]
         # Read is read, even if every word it found was already real text.
         _write_layer(page, _drop_native(lines, page, zoom), zoom)
-        done += 1
+        if page.number in numbers:
+            done += 1
     return needed, done
+
+
+#: A page is worth a precautionary read only when it has somewhere text could
+#: hide: an image of at least this fraction of the page, ...
+HIDDEN_TEXT_MIN_IMAGE = 0.01
+
+#: ... or this many vector paths, which is what text converted to outlines
+#: (a Canva or Illustrator export) looks like to an extractor.
+HIDDEN_TEXT_MIN_PATHS = 150
+
+
+def may_hide_text(page: fitz.Page) -> bool:
+    """Could `page` carry text that get_text() cannot see?"""
+    area = page.rect.get_area() or 1
+    try:
+        for info in page.get_image_info():
+            if (fitz.Rect(info["bbox"]) & page.rect).get_area() >= HIDDEN_TEXT_MIN_IMAGE * area:
+                return True
+    except Exception:
+        pass
+    try:
+        return len(page.get_drawings()) >= HIDDEN_TEXT_MIN_PATHS
+    except Exception:
+        return False
 
 
 def _safe_read(gray):
@@ -417,13 +465,15 @@ def _safe_read(gray):
         return []
 
 
-def ensure_text_layer(pdf_bytes: bytes, known=()) -> tuple[bytes, int, int]:
+def ensure_text_layer(pdf_bytes: bytes, known=(), force=()) -> tuple[bytes, int, int]:
     """add_text_layer() for bytes. Returns (pdf_bytes, needed, done); the
     input bytes come back untouched when no page needed OCR."""
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     try:
-        needed, done = add_text_layer(doc, known)
-        if not done:
+        if doc.needs_pass:
+            return pdf_bytes, 0, 0          # mask_pdf_bytes reports it properly
+        needed, done = add_text_layer(doc, known, force)
+        if not done and not force:
             return pdf_bytes, needed, done
         return doc.tobytes(garbage=3, deflate=True), needed, done
     finally:

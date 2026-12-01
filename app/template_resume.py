@@ -28,8 +28,7 @@ import html
 import io
 import re
 
-import fitz
-
+import pymupdf as fitz
 #: Contact fields read for the template, by API name. The email and phone
 #: fields are deliberately absent -- see the module docstring.
 PROFILE_FIELDS = (

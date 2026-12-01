@@ -3,7 +3,7 @@ Run: python -m tests.test_mask, or under pytest with the rest of tests/."""
 import os, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import fitz
+import pymupdf as fitz
 from app.mask import mask_pdf_bytes
 
 

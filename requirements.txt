@@ -3,7 +3,9 @@ jinja2>=3.1
 uvicorn[standard]>=0.27
 simple-salesforce>=1.12
 requests>=2.31
-pymupdf>=1.24
+# Exact: masking depends on MuPDF's redaction defaults (images=2, graphics=1,
+# text=0 in 1.28.2). Re-run tests/test_mask_precision.py before bumping.
+pymupdf==1.28.2
 python-multipart>=0.0.9
 psycopg[binary]>=3.1
 cryptography>=42.0

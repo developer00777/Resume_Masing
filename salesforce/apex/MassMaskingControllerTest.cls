@@ -365,4 +365,35 @@ private class MassMaskingControllerTest {
         System.assertNotEquals(null, rows);
         System.assertEquals(UserInfo.getUserName(), info.get('uname'));
     }
+
+    private class TokenMock implements HttpCalloutMock {
+        private Integer code;
+        TokenMock(Integer code) { this.code = code; }
+        public HttpResponse respond(HttpRequest req) {
+            System.assert(req.getEndpoint().endsWith('/page/launch-token'),
+                'must ask for a launch token, got ' + req.getEndpoint());
+            System.assert(req.getBody().contains('job_applicant_ids'), 'must send the selection');
+            return response(code, '{"status":"ok","token":"abc.def","expires_in":28800}');
+        }
+    }
+
+    @IsTest
+    static void pageTokenComesFromTheService() {
+        Test.setMock(HttpCalloutMock.class, new TokenMock(200));
+        Test.startTest();
+        String token = MassMaskingController.fetchPageToken(
+            new List<String>{ fakeId(SCSCHAMPS__Job_Applicant__c.SObjectType) });
+        Test.stopTest();
+        System.assertEquals('abc.def', token);
+    }
+
+    @IsTest
+    static void pageTokenIsBlankWhenTheServiceRefuses() {
+        Test.setMock(HttpCalloutMock.class, new TokenMock(401));
+        Test.startTest();
+        String token = MassMaskingController.fetchPageToken(
+            new List<String>{ fakeId(SCSCHAMPS__Job_Applicant__c.SObjectType) });
+        Test.stopTest();
+        System.assertEquals('', token);
+    }
 }

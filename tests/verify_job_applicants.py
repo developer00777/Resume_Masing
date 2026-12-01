@@ -105,7 +105,7 @@ def _resolve(sf, ref: str) -> str | None:
 
 def _residual_report(masked: bytes) -> dict[str, list[str]]:
     """Everything still identifiable in the masked PDF, as shapes."""
-    import fitz
+    import pymupdf as fitz
     from app import pii
 
     doc = fitz.open(stream=masked, filetype="pdf")

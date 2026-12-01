@@ -61,8 +61,39 @@ public class MassMaskingController {
             'displayNames' => String.join(displayNames, ','),
             'orgUrl'       => URL.getOrgDomainUrl().toExternalForm()
                               + '/services/Soap/c/59.0/' + UserInfo.getOrganizationId(),
-            'uname'        => UserInfo.getUserName()
+            'uname'        => UserInfo.getUserName(),
+            'pageToken'    => fetchPageToken(ids)
         };
+    }
+
+    // A short-lived token the masking page uses instead of the service's API
+    // key, scoped to these Job Applicants. Asked for server-to-server through
+    // the Named Credential (which carries X-API-Key), so only a user Salesforce
+    // let click the button gets one. Blank on any failure: the page then falls
+    // back to its own token until the service is set to require launch tokens.
+    @TestVisible
+    private static String fetchPageToken(List<String> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return '';
+        }
+        try {
+            HttpRequest req = new HttpRequest();
+            req.setEndpoint(NAMED_CREDENTIAL + '/page/launch-token');
+            req.setMethod('POST');
+            req.setHeader('Content-Type', 'application/json');
+            req.setTimeout(10000);
+            req.setBody(JSON.serialize(new Map<String, Object>{ 'job_applicant_ids' => ids }));
+            HttpResponse res = new Http().send(req);
+            if (res.getStatusCode() != 200) {
+                return '';
+            }
+            Map<String, Object> body = (Map<String, Object>) JSON.deserializeUntyped(res.getBody());
+            Object token = body.get('token');
+            return token == null ? '' : String.valueOf(token);
+        } catch (Exception e) {
+            System.debug(LoggingLevel.WARN, 'Page token request failed: ' + e.getMessage());
+            return '';
+        }
     }
 
     public class CandidatePii {

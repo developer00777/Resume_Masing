@@ -1,7 +1,7 @@
 """OCR of image-only resumes (app/ocr.py) and how /mask treats them."""
 import base64
 
-import fitz
+import pymupdf as fitz
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient

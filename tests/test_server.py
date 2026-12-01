@@ -9,9 +9,10 @@ Proves end-to-end through /mask:
 Run: ~/salesforce-ats/.venv/bin/python -m pytest tests/test_server.py -q
 """
 import os
+import re
 import sys
 
-import fitz
+import pymupdf as fitz
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -66,7 +67,7 @@ def _install_mocks(monkeypatch):
 
     monkeypatch.setattr(server.sf_client, "fetch_resume_pdf", fake_fetch)
     monkeypatch.setattr(server.sf_client, "resolve_account_id", lambda jaid, sf=None: None)
-    monkeypatch.setattr(server.sf_client, "fetch_watermark_png", fake_watermark)
+    monkeypatch.setattr(server.sf_client, "fetch_watermark", fake_watermark)
     monkeypatch.setattr(server.sf_client, "upload_masked_pdf", fake_upload)
     monkeypatch.setattr(server.sf_client, "fetch_job_applicant_name", lambda jaid, sf=None: "JA-00001")
     return captured
@@ -317,14 +318,14 @@ def test_mask_endpoint_surfaces_invalid_id_as_error(monkeypatch):
     assert "invalid" in body["detail"].lower()
 
 
-def test_mask_unenforced_without_api_key(monkeypatch):
-    """MASK_API_KEY unset -> no auth required (back-compat default)."""
+def test_mask_fails_closed_without_api_key(monkeypatch):
+    """MASK_API_KEY unset -> 503, not an open service. It used to mean "no
+    auth at all", which a forgotten env var turned into a public masker."""
     monkeypatch.delenv("MASK_API_KEY", raising=False)
     _install_mocks(monkeypatch)
     client = TestClient(server.app)
     resp = client.post("/mask", json={"job_applicant_id": "a0X000000000001", "mask_strings": SAMPLE_PII})
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "ok"
+    assert resp.status_code == 503
 
 
 def test_mask_requires_api_key_when_configured(monkeypatch):
@@ -349,14 +350,18 @@ def test_mask_requires_api_key_when_configured(monkeypatch):
     assert right_key.json()["status"] == "ok"
 
 
-def test_popup_is_real_html_and_carries_the_key(monkeypatch):
+def test_popup_is_real_html_and_never_carries_the_key(monkeypatch):
+    """/popup is served without auth, so the key it used to embed was public.
+    It carries a page token now."""
     monkeypatch.setenv("MASK_API_KEY", "s3cr3t")
     client = TestClient(server.app)
     resp = client.get("/popup")
     assert resp.status_code == 200
     assert resp.headers["content-type"].startswith("text/html")
     assert "<!DOCTYPE html>" in resp.text  # not JSON-escaped
-    assert 'const API_KEY = "s3cr3t"' in resp.text
+    assert "s3cr3t" not in resp.text
+    token = re.search(r'const PAGE_TOKEN = "([^"]+)"', resp.text).group(1)
+    assert server.page_auth.verify(token) is not None
 
 
 def test_candidate_mask_profile_index_renders(monkeypatch):
@@ -371,7 +376,8 @@ def test_candidate_mask_profile_index_renders(monkeypatch):
     assert resp.headers["content-type"].startswith("text/html")
     assert "Mask Profile" in resp.text
     assert "someone@org.partialcpy" in resp.text  # readonly uname field
-    assert '"api_key": "s3cr3t"' in resp.text  # templated ctx for app.js's fetch() auth
+    assert "s3cr3t" not in resp.text            # never the API key itself
+    assert '"page_token": "' in resp.text       # a scoped token for app.js's fetch() auth
     assert "/static/css/style.css" in resp.text
     assert "/static/js/app.js" in resp.text
 
@@ -639,9 +645,9 @@ def test_mask_with_inline_watermark_base64(monkeypatch):
     captured = _install_mocks(monkeypatch)
 
     def fail_if_called(account_id=None, sf=None):
-        raise AssertionError("fetch_watermark_png should not be called when watermark_base64 is set")
+        raise AssertionError("fetch_watermark should not be called when watermark_base64 is set")
 
-    monkeypatch.setattr(server.sf_client, "fetch_watermark_png", fail_if_called)
+    monkeypatch.setattr(server.sf_client, "fetch_watermark", fail_if_called)
 
     client = TestClient(server.app)
     # A real (if minimal) 1x1 transparent PNG — PyMuPDF's decoder requires valid image data.
@@ -799,7 +805,7 @@ def test_mask_retries_once_on_expired_session(monkeypatch):
 
     monkeypatch.setattr(server.sf_client, "fetch_resume_pdf", fake_fetch)
     monkeypatch.setattr(server.sf_client, "resolve_account_id", lambda jaid, sf=None: None)
-    monkeypatch.setattr(server.sf_client, "fetch_watermark_png", lambda account_id=None, sf=None: None)
+    monkeypatch.setattr(server.sf_client, "fetch_watermark", lambda account_id=None, sf=None: None)
     monkeypatch.setattr(server.sf_client, "upload_masked_pdf",
                         lambda jaid, pdf_bytes, filename, sf=None: "068000000000009AAA")
 

@@ -28,7 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import fitz  # noqa: E402
+import pymupdf as fitz  # noqa: E402
 import numpy as np  # noqa: E402
 
 from app import mask, ocr  # noqa: E402

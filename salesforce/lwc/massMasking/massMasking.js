@@ -131,7 +131,10 @@ export default class MassMasking extends LightningElement {
                     + '?sfURL=' + encodeURIComponent(ctx.orgUrl)
                     + '&uname=' + encodeURIComponent(ctx.uname)
                     + '&sfjobapplicantid=' + encodeURIComponent(ctx.ids)
-                    + '&displaynames=' + encodeURIComponent(displayNames);
+                    + '&displaynames=' + encodeURIComponent(displayNames)
+                    // Launch token: lets the page act on this selection without
+                    // ever holding the service's API key.
+                    + (ctx.pageToken ? '&pt=' + encodeURIComponent(ctx.pageToken) : '');
 
                 window.open(url, '_blank');
             })
